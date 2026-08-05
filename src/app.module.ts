@@ -18,6 +18,7 @@ import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import { CloudinaryModule } from './common/cloudinary/cloudinary.module';
 import { StripeModule } from './common/stripe/stripe.module';
 import { ConnectModule } from './connect/connect.module';
+import { PaymentsModule } from './payments/payments.module';
 
 @Module({
   imports: [
@@ -66,6 +67,7 @@ import { ConnectModule } from './connect/connect.module';
     CloudinaryModule,
     StripeModule,
     ConnectModule,
+    PaymentsModule,
   ],
   controllers: [],
   providers: [
