@@ -22,6 +22,7 @@ import { ConnectModule } from './connect/connect.module';
 import { PaymentsModule } from './payments/payments.module';
 import { PayoutsModule } from './payouts/payouts.module';
 import { LedgerModule } from './common/ledger/ledger.module';
+import { AdminPayoutsModule } from './admin/admin-payouts.module';
 
 @Module({
   imports: [
@@ -74,6 +75,7 @@ import { LedgerModule } from './common/ledger/ledger.module';
     PaymentsModule,
     PayoutsModule,
     LedgerModule,
+    AdminPayoutsModule,
   ],
   controllers: [],
   providers: [
