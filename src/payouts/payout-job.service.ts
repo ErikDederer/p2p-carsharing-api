@@ -7,6 +7,7 @@ import { PrismaService } from 'prisma/prisma.service';
 import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { idempotencyKey } from 'src/common/stripe/idempotency-key.util';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
+import { DepositsService } from 'src/deposits/deposits.service';
 import { PayoutsRepository, ALREADY_CLAIMED } from './payouts.repository';
 
 type DuePayment = Awaited<
@@ -24,6 +25,7 @@ export class PayoutJobService implements OnModuleInit {
     @Inject(STRIPE_CLIENT) private readonly stripe: Stripe,
     private readonly payoutsRepo: PayoutsRepository,
     private readonly ledgerRepo: LedgerRepository,
+    private readonly depositsService: DepositsService,
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly schedulerRegistry: SchedulerRegistry,
@@ -163,6 +165,18 @@ export class PayoutJobService implements OnModuleInit {
       this.logger.log(
         `Payout succeeded for booking ${payment.bookingId}: transfer ${transfer.id}`,
       );
+
+      // Deposit release rides along on the same "no open dispute" signal
+      // as the payout itself — a held Payment (ON_HOLD) never reaches this
+      // point at all. A failure here must not undo the payout above; it's
+      // logged for manual follow-up rather than retried automatically
+      // (unlike the payout, the deposit release has no attempts/backoff
+      // tracking of its own yet).
+      await this.depositsService.autoRelease(payment.bookingId).catch((err) => {
+        this.logger.error(
+          `Deposit auto-release failed for booking ${payment.bookingId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.logger.error(

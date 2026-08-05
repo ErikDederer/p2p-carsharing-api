@@ -5,7 +5,7 @@ import {
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PaymentStatus } from '@prisma/client';
+import { DepositStatus, PaymentStatus } from '@prisma/client';
 import Stripe from 'stripe';
 import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { PaymentsRepository } from './payments.repository';
@@ -15,12 +15,31 @@ import {
 } from './webhook-events.repository';
 import { resolvePaymentTransition } from './payment-state-machine';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
+import { DepositsRepository } from 'src/deposits/deposits.repository';
+
+// A single PaymentIntent event type is shared by both the main rental
+// Payment and an optional Deposit — metadata.kind on the PaymentIntent
+// (set at creation, see PaymentsService/DepositsService) tells them apart.
+const HANDLED_EVENT_TYPES = new Set([
+  'payment_intent.succeeded',
+  'payment_intent.payment_failed',
+  'payment_intent.canceled',
+]);
 
 // event.type -> the Payment state this event asks us to move to.
 const PAYMENT_INTENT_TARGET_STATUS: Partial<Record<string, PaymentStatus>> = {
   'payment_intent.succeeded': PaymentStatus.HELD,
   'payment_intent.payment_failed': PaymentStatus.FAILED,
   'payment_intent.canceled': PaymentStatus.CANCELED,
+};
+
+// event.type -> the Deposit state this event asks us to move to. Mostly
+// relevant to the CHARGE_AND_REFUND strategy (an AUTH_HOLD PaymentIntent
+// goes to requires_capture, not succeeded, until explicitly captured).
+const DEPOSIT_INTENT_TARGET_STATUS: Partial<Record<string, DepositStatus>> = {
+  'payment_intent.succeeded': DepositStatus.CHARGED,
+  'payment_intent.payment_failed': DepositStatus.EXPIRED,
+  'payment_intent.canceled': DepositStatus.EXPIRED,
 };
 
 @Injectable()
@@ -33,6 +52,7 @@ export class WebhookService {
     private readonly webhookEventsRepo: WebhookEventsRepository,
     private readonly paymentsRepo: PaymentsRepository,
     private readonly ledgerRepo: LedgerRepository,
+    private readonly depositsRepo: DepositsRepository,
   ) {}
 
   verifyAndParse(rawBody: Buffer, signature: string): Stripe.Event {
@@ -82,8 +102,7 @@ export class WebhookService {
   }
 
   private async process(event: Stripe.Event): Promise<void> {
-    const targetStatus = PAYMENT_INTENT_TARGET_STATUS[event.type];
-    if (!targetStatus) {
+    if (!HANDLED_EVENT_TYPES.has(event.type)) {
       this.logger.debug(`Ignoring unhandled event type: ${event.type}`);
       return;
     }
@@ -96,6 +115,21 @@ export class WebhookService {
       );
       return;
     }
+
+    if (paymentIntent.metadata?.kind === 'deposit') {
+      await this.processDeposit(event.type, bookingId);
+      return;
+    }
+
+    await this.processPayment(event.type, bookingId);
+  }
+
+  private async processPayment(
+    eventType: string,
+    bookingId: string,
+  ): Promise<void> {
+    const targetStatus = PAYMENT_INTENT_TARGET_STATUS[eventType];
+    if (!targetStatus) return;
 
     const payment = await this.paymentsRepo.findByBookingId(bookingId);
     if (!payment) {
@@ -130,5 +164,33 @@ export class WebhookService {
         payment.currency,
       );
     }
+  }
+
+  private async processDeposit(
+    eventType: string,
+    bookingId: string,
+  ): Promise<void> {
+    const targetStatus = DEPOSIT_INTENT_TARGET_STATUS[eventType];
+    if (!targetStatus) return;
+
+    const deposit = await this.depositsRepo.findByBookingId(bookingId);
+    if (!deposit) {
+      this.logger.warn(
+        `No Deposit row found for booking ${bookingId}, skipping`,
+      );
+      return;
+    }
+
+    // Deposits only ever leave AUTHORIZED via a webhook — CAPTURED/
+    // RELEASED/REFUNDED are admin/job-driven and must never be clobbered
+    // by a redelivered or out-of-order event.
+    if (deposit.status !== DepositStatus.AUTHORIZED) {
+      this.logger.debug(
+        `Deposit ${deposit.id} already ${deposit.status}, ignoring ${eventType}`,
+      );
+      return;
+    }
+
+    await this.depositsRepo.updateStatus(deposit.id, targetStatus);
   }
 }

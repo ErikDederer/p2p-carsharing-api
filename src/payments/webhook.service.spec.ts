@@ -1,7 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { BadRequestException } from '@nestjs/common';
-import { PaymentStatus } from '@prisma/client';
+import { DepositStatus, PaymentStatus } from '@prisma/client';
 import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { WebhookService } from './webhook.service';
 import { PaymentsRepository } from './payments.repository';
@@ -10,6 +10,7 @@ import {
   DUPLICATE_EVENT,
 } from './webhook-events.repository';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
+import { DepositsRepository } from 'src/deposits/deposits.repository';
 
 describe('WebhookService', () => {
   let service: WebhookService;
@@ -17,12 +18,14 @@ describe('WebhookService', () => {
   let webhookEventsRepo: { recordOnce: jest.Mock; markProcessed: jest.Mock };
   let paymentsRepo: { findByBookingId: jest.Mock; updateStatus: jest.Mock };
   let ledgerRepo: { recordCapture: jest.Mock };
+  let depositsRepo: { findByBookingId: jest.Mock; updateStatus: jest.Mock };
 
   beforeEach(async () => {
     stripe = { webhooks: { constructEvent: jest.fn() } };
     webhookEventsRepo = { recordOnce: jest.fn(), markProcessed: jest.fn() };
     paymentsRepo = { findByBookingId: jest.fn(), updateStatus: jest.fn() };
     ledgerRepo = { recordCapture: jest.fn() };
+    depositsRepo = { findByBookingId: jest.fn(), updateStatus: jest.fn() };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -35,6 +38,7 @@ describe('WebhookService', () => {
         { provide: WebhookEventsRepository, useValue: webhookEventsRepo },
         { provide: PaymentsRepository, useValue: paymentsRepo },
         { provide: LedgerRepository, useValue: ledgerRepo },
+        { provide: DepositsRepository, useValue: depositsRepo },
       ],
     }).compile();
 
@@ -54,13 +58,17 @@ describe('WebhookService', () => {
   });
 
   describe('handle', () => {
-    const paymentIntentEvent = (type: string, bookingId?: string): any => ({
+    const paymentIntentEvent = (
+      type: string,
+      bookingId?: string,
+      kind?: string,
+    ): any => ({
       id: 'evt_1',
       type,
       data: {
         object: {
           id: 'pi_1',
-          metadata: bookingId ? { bookingId } : {},
+          metadata: bookingId ? { bookingId, ...(kind ? { kind } : {}) } : {},
         },
       },
     });
@@ -152,6 +160,42 @@ describe('WebhookService', () => {
         'we5',
         'db down',
       );
+    });
+
+    it('routes a deposit-kind event to the Deposit, not the Payment', async () => {
+      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we6' });
+      depositsRepo.findByBookingId.mockResolvedValue({
+        id: 'deposit1',
+        status: DepositStatus.AUTHORIZED,
+      });
+
+      await service.handle(
+        paymentIntentEvent('payment_intent.succeeded', 'booking1', 'deposit'),
+      );
+
+      expect(paymentsRepo.findByBookingId).not.toHaveBeenCalled();
+      expect(depositsRepo.updateStatus).toHaveBeenCalledWith(
+        'deposit1',
+        DepositStatus.CHARGED,
+      );
+    });
+
+    it('does not clobber a Deposit that already left AUTHORIZED', async () => {
+      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we7' });
+      depositsRepo.findByBookingId.mockResolvedValue({
+        id: 'deposit1',
+        status: DepositStatus.RELEASED,
+      });
+
+      await service.handle(
+        paymentIntentEvent(
+          'payment_intent.payment_failed',
+          'booking1',
+          'deposit',
+        ),
+      );
+
+      expect(depositsRepo.updateStatus).not.toHaveBeenCalled();
     });
   });
 });
