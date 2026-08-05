@@ -1,8 +1,9 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BookingStatus, PaymentStatus } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
+import { CancellationService } from 'src/refunds/cancellation.service';
 import { BookingsService } from './bookings.service';
 
 describe('BookingsService — Connect payout gate', () => {
@@ -46,6 +47,7 @@ describe('BookingsService — Connect payout gate', () => {
         BookingsService,
         { provide: PrismaService, useValue: prisma },
         { provide: ConfigService, useValue: config },
+        { provide: CancellationService, useValue: {} },
       ],
     }).compile();
 
@@ -130,6 +132,7 @@ describe('BookingsService — completeBooking payout hook', () => {
         BookingsService,
         { provide: PrismaService, useValue: prisma },
         { provide: ConfigService, useValue: config },
+        { provide: CancellationService, useValue: {} },
       ],
     }).compile();
 
@@ -176,5 +179,76 @@ describe('BookingsService — completeBooking payout hook', () => {
     expect(Math.abs(disputeWindowEndsAt.getTime() - expectedMs)).toBeLessThan(
       5000,
     );
+  });
+});
+
+describe('BookingsService — cancelBooking', () => {
+  let service: BookingsService;
+  let prisma: { booking: { findUnique: jest.Mock } };
+  let cancellationService: { cancelWithRefund: jest.Mock };
+
+  const booking = {
+    id: 'booking1',
+    renterId: 'renter1',
+    startAt: new Date('2026-09-10T12:00:00.000Z'),
+    car: { ownerId: 'owner1', cancellationPolicy: 'MODERATE' },
+    bookingStatus: BookingStatus.CONFIRMED,
+  };
+
+  beforeEach(async () => {
+    prisma = { booking: { findUnique: jest.fn().mockResolvedValue(booking) } };
+    cancellationService = { cancelWithRefund: jest.fn() };
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        BookingsService,
+        { provide: PrismaService, useValue: prisma },
+        { provide: ConfigService, useValue: { get: jest.fn() } },
+        { provide: CancellationService, useValue: cancellationService },
+      ],
+    }).compile();
+
+    service = module.get(BookingsService);
+  });
+
+  it('rejects when neither renter nor owner', async () => {
+    await expect(
+      service.cancelBooking('booking1', 'someone-else'),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('rejects cancelling an already CANCELLED booking', async () => {
+    prisma.booking.findUnique.mockResolvedValue({
+      ...booking,
+      bookingStatus: BookingStatus.CANCELLED,
+    });
+
+    await expect(service.cancelBooking('booking1', 'renter1')).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(cancellationService.cancelWithRefund).not.toHaveBeenCalled();
+  });
+
+  it('delegates to CancellationService with the car policy and start date', async () => {
+    cancellationService.cancelWithRefund.mockResolvedValue({
+      id: 'booking1',
+      bookingStatus: BookingStatus.CANCELLED,
+    });
+
+    await service.cancelBooking('booking1', 'renter1');
+
+    expect(cancellationService.cancelWithRefund).toHaveBeenCalledWith(
+      'booking1',
+      booking.car,
+      booking.startAt,
+    );
+  });
+
+  it('allows the owner to cancel too', async () => {
+    cancellationService.cancelWithRefund.mockResolvedValue({});
+
+    await service.cancelBooking('booking1', 'owner1');
+
+    expect(cancellationService.cancelWithRefund).toHaveBeenCalledTimes(1);
   });
 });
