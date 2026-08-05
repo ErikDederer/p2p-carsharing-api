@@ -14,6 +14,7 @@ model User {
   lastName      String?        @map("last_name")
   phone         String?
   avatarUrl     String?        @map("avatar_url")
+  role          UserRole       @default(user)
   isBlocked     Boolean        @default(false) @map("is_blocked")
   isVerified    Boolean        @default(false) @map("is_verified")
   createdAt     DateTime       @default(now()) @map("created_at")
@@ -22,33 +23,35 @@ model User {
   bookings      Booking[]      @relation("RenterBookings")
   cars          Car[]
   refreshTokens RefreshToken[]
+  stripeAccount StripeAccount?
 
   @@map("users")
 }
 
 model Car {
-  id           String       @id @default(uuid(7))
-  ownerId      String       @map("owner_id")
-  brand        String
-  model        String
-  year         Int
-  fuelType     FuelType     @map("fuel_type")
-  transmission Transmission
-  description  String?
-  pricePerDay  Decimal      @map("price_per_day")
-  deposit      Decimal
-  address      String
-  lat          Decimal
-  lng          Decimal
-  carStatus    CarStatus    @default(active) @map("car_status")
-  deletedAt    DateTime?    @map("deleted_at")
-  createdAt    DateTime     @default(now()) @map("created_at")
-  updatedAt    DateTime     @updatedAt @map("updated_at")
-  seats        Int          @default(5)
-  bookings     Booking[]
-  photos       CarPhoto[]
-  owner        User         @relation(fields: [ownerId], references: [id])
-  slots        Slot[]
+  id                 String             @id @default(uuid(7))
+  ownerId            String             @map("owner_id")
+  brand              String
+  model              String
+  year               Int
+  fuelType           FuelType           @map("fuel_type")
+  transmission       Transmission
+  description        String?
+  pricePerDay        Decimal            @map("price_per_day")
+  deposit            Decimal
+  address            String
+  lat                Decimal
+  lng                Decimal
+  carStatus          CarStatus          @default(active) @map("car_status")
+  deletedAt          DateTime?          @map("deleted_at")
+  createdAt          DateTime           @default(now()) @map("created_at")
+  updatedAt          DateTime           @updatedAt @map("updated_at")
+  seats              Int                @default(5)
+  cancellationPolicy CancellationPolicy @default(MODERATE) @map("cancellation_policy")
+  bookings           Booking[]
+  photos             CarPhoto[]
+  owner              User               @relation(fields: [ownerId], references: [id])
+  slots              Slot[]
 
   @@map("cars")
 }
@@ -76,18 +79,21 @@ model Slot {
 }
 
 model Booking {
-  id            String        @id @default(uuid(7))
-  carId         String        @map("car_id")
-  renterId      String        @map("renter_id")
-  startAt       DateTime      @map("start_at")
-  endAt         DateTime      @map("end_at")
-  totalPrice    Decimal       @map("total_price")
-  depositAmount Decimal       @map("deposit_amount")
-  bookingStatus BookingStatus @default(PENDING) @map("booking_status")
-  createdAt     DateTime      @default(now()) @map("created_at")
-  updatedAt     DateTime      @updatedAt @map("updated_at")
-  car           Car           @relation(fields: [carId], references: [id])
-  renter        User          @relation("RenterBookings", fields: [renterId], references: [id])
+  id             String          @id @default(uuid(7))
+  carId          String          @map("car_id")
+  renterId       String          @map("renter_id")
+  startAt        DateTime        @map("start_at")
+  endAt          DateTime        @map("end_at")
+  totalPrice     Decimal         @map("total_price")
+  depositAmount  Decimal         @map("deposit_amount")
+  bookingStatus  BookingStatus   @default(PENDING) @map("booking_status")
+  createdAt      DateTime        @default(now()) @map("created_at")
+  updatedAt      DateTime        @updatedAt @map("updated_at")
+  car            Car             @relation(fields: [carId], references: [id])
+  renter         User            @relation("RenterBookings", fields: [renterId], references: [id])
+  payment        Payment?
+  deposit        Deposit?
+  transferRecord TransferRecord?
 
   @@map("bookings")
 }
@@ -132,4 +138,174 @@ enum BookingStatus {
   CONFIRMED
   CANCELLED
   COMPLETED
+}
+
+enum UserRole {
+  user
+  admin
+}
+
+enum CancellationPolicy {
+  FLEXIBLE
+  MODERATE
+  STRICT
+}
+
+// ---------------------------------------------------------------------------
+// Payments (Stripe Connect)
+// ---------------------------------------------------------------------------
+
+model StripeAccount {
+  id              String   @id @default(uuid(7))
+  userId          String   @unique @map("user_id")
+  stripeAccountId String   @unique @map("stripe_account_id")
+  chargesEnabled  Boolean  @default(false) @map("charges_enabled")
+  payoutsEnabled  Boolean  @default(false) @map("payouts_enabled")
+  transfersActive Boolean  @default(false) @map("transfers_active")
+  requirementsDue String[] @map("requirements_due")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+  user            User     @relation(fields: [userId], references: [id])
+
+  @@map("stripe_accounts")
+}
+
+enum PaymentStatus {
+  CREATED
+  PROCESSING
+  HELD
+  RELEASING
+  TRANSFERRED
+  PARTIALLY_REFUNDED
+  REFUNDED
+  CANCELED
+  FAILED
+}
+
+// Amounts below are always minor currency units (cents). Never Float.
+model Payment {
+  id                    String        @id @default(uuid(7))
+  bookingId             String        @unique @map("booking_id")
+  stripePaymentIntentId String        @unique @map("stripe_payment_intent_id")
+  amountTotal           Int           @map("amount_total")
+  platformFeeAmount     Int           @map("platform_fee_amount")
+  ownerAmount           Int           @map("owner_amount")
+  currency              String        @default("eur")
+  status                PaymentStatus @default(CREATED)
+  disputeWindowEndsAt   DateTime?     @map("dispute_window_ends_at")
+  capturedAt            DateTime?     @map("captured_at")
+  releasedAt            DateTime?     @map("released_at")
+  createdAt             DateTime      @default(now()) @map("created_at")
+  updatedAt             DateTime      @updatedAt @map("updated_at")
+  booking               Booking       @relation(fields: [bookingId], references: [id])
+  refunds               Refund[]
+
+  @@map("payments")
+}
+
+enum DepositStatus {
+  AUTHORIZED
+  CAPTURED
+  RELEASED
+  EXPIRED
+  CHARGED
+  REFUNDED
+}
+
+enum DepositHoldStrategy {
+  AUTH_HOLD
+  CHARGE_AND_REFUND
+}
+
+model Deposit {
+  id                    String              @id @default(uuid(7))
+  bookingId             String              @unique @map("booking_id")
+  stripePaymentIntentId String              @unique @map("stripe_payment_intent_id")
+  amount                Int
+  status                DepositStatus       @default(AUTHORIZED)
+  holdStrategy          DepositHoldStrategy @map("hold_strategy")
+  capturedAmount        Int?                @map("captured_amount")
+  releasedAt            DateTime?           @map("released_at")
+  createdAt             DateTime            @default(now()) @map("created_at")
+  updatedAt             DateTime            @updatedAt @map("updated_at")
+  booking               Booking             @relation(fields: [bookingId], references: [id])
+
+  @@map("deposits")
+}
+
+enum TransferStatus {
+  PENDING
+  PROCESSING
+  SUCCEEDED
+  FAILED
+  DEAD_LETTER
+}
+
+model TransferRecord {
+  id               String         @id @default(uuid(7))
+  bookingId        String         @unique @map("booking_id")
+  stripeTransferId String?        @unique @map("stripe_transfer_id")
+  amountOwner      Int            @map("amount_owner")
+  amountPlatform   Int            @map("amount_platform")
+  status           TransferStatus @default(PENDING)
+  attempts         Int            @default(0)
+  lastError        String?        @map("last_error")
+  executedAt       DateTime?      @map("executed_at")
+  createdAt        DateTime       @default(now()) @map("created_at")
+  updatedAt        DateTime       @updatedAt @map("updated_at")
+  booking          Booking        @relation(fields: [bookingId], references: [id])
+
+  @@map("transfer_records")
+}
+
+enum LedgerAccount {
+  PLATFORM_ESCROW
+  CASH_CLEARING
+  OWNER_PAYABLE
+  PLATFORM_REVENUE
+}
+
+enum LedgerDirection {
+  DEBIT
+  CREDIT
+}
+
+// Append-only double-entry ledger. Rows are never updated or deleted.
+model LedgerEntry {
+  id        String          @id @default(uuid(7))
+  account   LedgerAccount
+  direction LedgerDirection
+  amount    Int
+  currency  String          @default("eur")
+  refType   String          @map("ref_type")
+  refId     String          @map("ref_id")
+  createdAt DateTime        @default(now()) @map("created_at")
+
+  @@index([refType, refId])
+  @@map("ledger_entries")
+}
+
+model WebhookEvent {
+  id            String    @id @default(uuid(7))
+  stripeEventId String    @unique @map("stripe_event_id")
+  type          String
+  payload       Json
+  processedAt   DateTime? @map("processed_at")
+  error         String?
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  @@map("webhook_events")
+}
+
+model Refund {
+  id             String   @id @default(uuid(7))
+  paymentId      String   @map("payment_id")
+  amount         Int
+  reason         String
+  stripeRefundId String   @unique @map("stripe_refund_id")
+  status         String
+  createdAt      DateTime @default(now()) @map("created_at")
+  payment        Payment  @relation(fields: [paymentId], references: [id])
+
+  @@map("refunds")
 }
