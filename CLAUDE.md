@@ -2,6 +2,17 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
+## Development Rules
+
+1. Before writing any code, read the relevant files and produce a plan of the changes (files, models, endpoints, migrations, risks). Do not write code until the plan is confirmed.
+2. Follow the repo's existing patterns: module structure, DTOs + `class-validator`, error handling, naming, test style. If a pattern is ambiguous, present two options with a recommendation — don't pick one silently.
+3. Any schema change goes through a Prisma migration. No manual DB edits.
+4. No secrets in code: env vars only, and keep `.env.example` up to date.
+5. Don't break existing endpoints. Breaking changes only when explicit and versioned.
+6. Every new module needs: unit tests for the business logic, plus e2e tests for the happy path and key error cases.
+7. For external APIs (Stripe, etc.), check the current official documentation — don't rely on memory. If the API version used in the repo differs from the docs, call that out.
+8. Money is always integer cents (`Int`) or `Decimal`. `Float` is forbidden.
+
 ## Git Flow
 
 ### Branches
