@@ -29,7 +29,7 @@ describe('DepositsService', () => {
   const booking = {
     id: 'booking1',
     renterId: 'renter1',
-    endAt: new Date('2026-09-05T00:00:00.000Z'), // short rental -> AUTH_HOLD
+    endAt: new Date('2026-09-02T00:00:00.000Z'), // short rental -> AUTH_HOLD even under the standard (non-extended) cap
     car: { deposit: 200 },
   };
 
@@ -87,7 +87,7 @@ describe('DepositsService', () => {
       expect(stripe.paymentIntents.create).not.toHaveBeenCalled();
     });
 
-    it('creates a manual-capture PaymentIntent with extended auth for a short rental', async () => {
+    it('creates a manual-capture PaymentIntent for a short rental, without extended auth by default', async () => {
       repo.findByBookingId.mockResolvedValue(null);
       stripe.paymentIntents.create.mockResolvedValue({
         id: 'pi_dep_1',
@@ -97,15 +97,17 @@ describe('DepositsService', () => {
 
       const result = await service.ensureDeposit('booking1', 'renter1');
 
+      // No payment_method_options / request_extended_authorization here —
+      // STRIPE_EXTENDED_AUTH_ENABLED defaults to false because a standard
+      // (non-IC+) Stripe account gets a hard error requesting it (confirmed
+      // live: "not eligible for the requested card features").
       expect(stripe.paymentIntents.create).toHaveBeenCalledWith(
-        expect.objectContaining({
+        {
           amount: 20000,
+          currency: 'eur',
           capture_method: 'manual',
           metadata: { bookingId: 'booking1', kind: 'deposit' },
-          payment_method_options: {
-            card: { request_extended_authorization: 'if_available' },
-          },
-        }),
+        },
         { idempotencyKey: 'deposits:checkout:booking1' },
       );
       expect(repo.create).toHaveBeenCalledWith({
@@ -120,6 +122,74 @@ describe('DepositsService', () => {
         amount: 20000,
         holdStrategy: DepositHoldStrategy.AUTH_HOLD,
       });
+    });
+
+    it('falls back to CHARGE_AND_REFUND past the tighter standard-auth cap even for a rental well under 25 days', async () => {
+      prisma.booking.findUnique.mockResolvedValue({
+        ...booking,
+        endAt: new Date('2026-09-10T00:00:00.000Z'), // 9 days out — fine for extended auth (25d) but not the 5-day standard cap
+      });
+      repo.findByBookingId.mockResolvedValue(null);
+      stripe.paymentIntents.create.mockResolvedValue({
+        id: 'pi_dep_1',
+        client_secret: 'secret_dep_1',
+      });
+      repo.create.mockResolvedValue({ id: 'deposit1' });
+
+      await service.ensureDeposit('booking1', 'renter1');
+
+      expect(repo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          holdStrategy: DepositHoldStrategy.CHARGE_AND_REFUND,
+        }),
+      );
+    });
+
+    it('requests extended authorization once STRIPE_EXTENDED_AUTH_ENABLED is turned on', async () => {
+      const module: TestingModule = await Test.createTestingModule({
+        providers: [
+          DepositsService,
+          { provide: STRIPE_CLIENT, useValue: stripe },
+          { provide: DepositsRepository, useValue: repo },
+          { provide: PrismaService, useValue: prisma },
+          {
+            provide: ConfigService,
+            useValue: {
+              get: jest.fn((key: string, fallback: unknown) =>
+                key === 'STRIPE_EXTENDED_AUTH_ENABLED' ? 'true' : fallback,
+              ),
+            },
+          },
+        ],
+      }).compile();
+      const extendedAuthService = module.get(DepositsService);
+
+      prisma.booking.findUnique.mockResolvedValue({
+        ...booking,
+        endAt: new Date('2026-09-10T00:00:00.000Z'), // beyond the 5-day standard cap, within the 25-day extended one
+      });
+      repo.findByBookingId.mockResolvedValue(null);
+      stripe.paymentIntents.create.mockResolvedValue({
+        id: 'pi_dep_1',
+        client_secret: 'secret_dep_1',
+      });
+      repo.create.mockResolvedValue({ id: 'deposit1' });
+
+      await extendedAuthService.ensureDeposit('booking1', 'renter1');
+
+      expect(stripe.paymentIntents.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          payment_method_options: {
+            card: { request_extended_authorization: 'if_available' },
+          },
+        }),
+        expect.anything(),
+      );
+      expect(repo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          holdStrategy: DepositHoldStrategy.AUTH_HOLD,
+        }),
+      );
     });
 
     it('creates an automatic-capture PaymentIntent for a long rental (CHARGE_AND_REFUND)', async () => {
