@@ -24,6 +24,7 @@ import { PayoutsModule } from './payouts/payouts.module';
 import { LedgerModule } from './common/ledger/ledger.module';
 import { AdminPayoutsModule } from './admin/admin-payouts.module';
 import { RefundsModule } from './refunds/refunds.module';
+import { DepositsModule } from './deposits/deposits.module';
 
 @Module({
   imports: [
@@ -78,6 +79,7 @@ import { RefundsModule } from './refunds/refunds.module';
     LedgerModule,
     AdminPayoutsModule,
     RefundsModule,
+    DepositsModule,
   ],
   controllers: [],
   providers: [

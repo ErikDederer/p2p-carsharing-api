@@ -1,0 +1,303 @@
+import { Test, TestingModule } from '@nestjs/testing';
+import { ConfigService } from '@nestjs/config';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { DepositHoldStrategy, DepositStatus } from '@prisma/client';
+import { PrismaService } from 'prisma/prisma.service';
+import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
+import { DepositsService } from './deposits.service';
+import { DepositsRepository } from './deposits.repository';
+
+describe('DepositsService', () => {
+  let service: DepositsService;
+  let stripe: {
+    paymentIntents: {
+      create: jest.Mock;
+      retrieve: jest.Mock;
+      cancel: jest.Mock;
+      capture: jest.Mock;
+    };
+    refunds: { create: jest.Mock };
+  };
+  let repo: {
+    findByBookingId: jest.Mock;
+    create: jest.Mock;
+    updateStripePaymentIntent: jest.Mock;
+    updateStatus: jest.Mock;
+  };
+  let prisma: { booking: { findUnique: jest.Mock } };
+
+  const booking = {
+    id: 'booking1',
+    renterId: 'renter1',
+    endAt: new Date('2026-09-05T00:00:00.000Z'), // short rental -> AUTH_HOLD
+    car: { deposit: 200 },
+  };
+
+  beforeEach(async () => {
+    stripe = {
+      paymentIntents: {
+        create: jest.fn(),
+        retrieve: jest.fn(),
+        cancel: jest.fn(),
+        capture: jest.fn(),
+      },
+      refunds: { create: jest.fn() },
+    };
+    repo = {
+      findByBookingId: jest.fn(),
+      create: jest.fn(),
+      updateStripePaymentIntent: jest.fn(),
+      updateStatus: jest.fn(),
+    };
+    prisma = { booking: { findUnique: jest.fn().mockResolvedValue(booking) } };
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        DepositsService,
+        { provide: STRIPE_CLIENT, useValue: stripe },
+        { provide: DepositsRepository, useValue: repo },
+        { provide: PrismaService, useValue: prisma },
+        {
+          provide: ConfigService,
+          useValue: {
+            get: jest.fn((_key: string, fallback: unknown) => fallback),
+          },
+        },
+      ],
+    }).compile();
+
+    service = module.get(DepositsService);
+    jest.useFakeTimers().setSystemTime(new Date('2026-09-01T00:00:00.000Z'));
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  describe('ensureDeposit', () => {
+    it('returns null when the car has no deposit', async () => {
+      prisma.booking.findUnique.mockResolvedValue({
+        ...booking,
+        car: { deposit: 0 },
+      });
+
+      const result = await service.ensureDeposit('booking1', 'renter1');
+
+      expect(result).toBeNull();
+      expect(stripe.paymentIntents.create).not.toHaveBeenCalled();
+    });
+
+    it('creates a manual-capture PaymentIntent with extended auth for a short rental', async () => {
+      repo.findByBookingId.mockResolvedValue(null);
+      stripe.paymentIntents.create.mockResolvedValue({
+        id: 'pi_dep_1',
+        client_secret: 'secret_dep_1',
+      });
+      repo.create.mockResolvedValue({ id: 'deposit1' });
+
+      const result = await service.ensureDeposit('booking1', 'renter1');
+
+      expect(stripe.paymentIntents.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          amount: 20000,
+          capture_method: 'manual',
+          metadata: { bookingId: 'booking1', kind: 'deposit' },
+          payment_method_options: {
+            card: { request_extended_authorization: 'if_available' },
+          },
+        }),
+        { idempotencyKey: 'deposits:checkout:booking1' },
+      );
+      expect(repo.create).toHaveBeenCalledWith({
+        bookingId: 'booking1',
+        stripePaymentIntentId: 'pi_dep_1',
+        amount: 20000,
+        holdStrategy: DepositHoldStrategy.AUTH_HOLD,
+      });
+      expect(result).toEqual({
+        depositId: 'deposit1',
+        clientSecret: 'secret_dep_1',
+        amount: 20000,
+        holdStrategy: DepositHoldStrategy.AUTH_HOLD,
+      });
+    });
+
+    it('creates an automatic-capture PaymentIntent for a long rental (CHARGE_AND_REFUND)', async () => {
+      prisma.booking.findUnique.mockResolvedValue({
+        ...booking,
+        endAt: new Date('2026-12-01T00:00:00.000Z'), // far beyond the max hold window
+      });
+      repo.findByBookingId.mockResolvedValue(null);
+      stripe.paymentIntents.create.mockResolvedValue({
+        id: 'pi_dep_1',
+        client_secret: 'secret_dep_1',
+      });
+      repo.create.mockResolvedValue({ id: 'deposit1' });
+
+      await service.ensureDeposit('booking1', 'renter1');
+
+      expect(stripe.paymentIntents.create).toHaveBeenCalledWith(
+        expect.objectContaining({ capture_method: 'automatic' }),
+        expect.anything(),
+      );
+      expect(repo.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          holdStrategy: DepositHoldStrategy.CHARGE_AND_REFUND,
+        }),
+      );
+    });
+
+    it('rejects when the booking belongs to someone else', async () => {
+      await expect(
+        service.ensureDeposit('booking1', 'someone-else'),
+      ).rejects.toThrow('This is not your booking');
+    });
+  });
+
+  describe('autoRelease', () => {
+    it('cancels the hold and marks RELEASED for an AUTH_HOLD deposit', async () => {
+      repo.findByBookingId.mockResolvedValue({
+        id: 'deposit1',
+        status: DepositStatus.AUTHORIZED,
+        stripePaymentIntentId: 'pi_dep_1',
+        capturedAmount: null,
+      });
+
+      await service.autoRelease('booking1');
+
+      expect(stripe.paymentIntents.cancel).toHaveBeenCalledWith(
+        'pi_dep_1',
+        {},
+        { idempotencyKey: 'deposits:release:booking1' },
+      );
+      expect(repo.updateStatus).toHaveBeenCalledWith(
+        'deposit1',
+        DepositStatus.RELEASED,
+        { releasedAt: expect.any(Date) },
+        undefined,
+      );
+    });
+
+    it('refunds and marks REFUNDED for a CHARGE_AND_REFUND deposit', async () => {
+      repo.findByBookingId.mockResolvedValue({
+        id: 'deposit1',
+        status: DepositStatus.CHARGED,
+        stripePaymentIntentId: 'pi_dep_1',
+        capturedAmount: null,
+      });
+
+      await service.autoRelease('booking1');
+
+      expect(stripe.refunds.create).toHaveBeenCalledWith(
+        { payment_intent: 'pi_dep_1' },
+        { idempotencyKey: 'deposits:refund:booking1' },
+      );
+      expect(repo.updateStatus).toHaveBeenCalledWith(
+        'deposit1',
+        DepositStatus.REFUNDED,
+        { releasedAt: expect.any(Date) },
+        undefined,
+      );
+    });
+
+    it('does nothing when there is no deposit for the booking', async () => {
+      repo.findByBookingId.mockResolvedValue(null);
+
+      await service.autoRelease('booking1');
+
+      expect(stripe.paymentIntents.cancel).not.toHaveBeenCalled();
+      expect(stripe.refunds.create).not.toHaveBeenCalled();
+    });
+
+    it('skips a deposit an admin has already resolved (capturedAmount set)', async () => {
+      repo.findByBookingId.mockResolvedValue({
+        id: 'deposit1',
+        status: DepositStatus.AUTHORIZED,
+        stripePaymentIntentId: 'pi_dep_1',
+        capturedAmount: 5000,
+      });
+
+      await service.autoRelease('booking1');
+
+      expect(stripe.paymentIntents.cancel).not.toHaveBeenCalled();
+      expect(repo.updateStatus).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('captureForDamage', () => {
+    it('captures part of an AUTH_HOLD deposit', async () => {
+      repo.findByBookingId.mockResolvedValue({
+        id: 'deposit1',
+        status: DepositStatus.AUTHORIZED,
+        stripePaymentIntentId: 'pi_dep_1',
+        amount: 20000,
+        capturedAmount: null,
+      });
+
+      await service.captureForDamage('booking1', 5000);
+
+      expect(stripe.paymentIntents.capture).toHaveBeenCalledWith(
+        'pi_dep_1',
+        { amount_to_capture: 5000 },
+        { idempotencyKey: 'deposits:capture:booking1' },
+      );
+      expect(repo.updateStatus).toHaveBeenCalledWith(
+        'deposit1',
+        DepositStatus.CAPTURED,
+        { capturedAmount: 5000 },
+      );
+    });
+
+    it('refunds only the difference for a CHARGE_AND_REFUND deposit', async () => {
+      repo.findByBookingId.mockResolvedValue({
+        id: 'deposit1',
+        status: DepositStatus.CHARGED,
+        stripePaymentIntentId: 'pi_dep_1',
+        amount: 20000,
+        capturedAmount: null,
+      });
+
+      await service.captureForDamage('booking1', 5000);
+
+      expect(stripe.refunds.create).toHaveBeenCalledWith(
+        { payment_intent: 'pi_dep_1', amount: 15000 },
+        { idempotencyKey: 'deposits:partial-refund:booking1' },
+      );
+      expect(stripe.paymentIntents.capture).not.toHaveBeenCalled();
+    });
+
+    it('rejects capturing more than the deposit amount', async () => {
+      repo.findByBookingId.mockResolvedValue({
+        id: 'deposit1',
+        status: DepositStatus.AUTHORIZED,
+        amount: 20000,
+        capturedAmount: null,
+      });
+
+      await expect(service.captureForDamage('booking1', 25000)).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('rejects capturing an already-resolved deposit', async () => {
+      repo.findByBookingId.mockResolvedValue({
+        id: 'deposit1',
+        status: DepositStatus.AUTHORIZED,
+        amount: 20000,
+        capturedAmount: 1000,
+      });
+
+      await expect(service.captureForDamage('booking1', 500)).rejects.toThrow(
+        BadRequestException,
+      );
+    });
+
+    it('throws NotFoundException when there is no deposit', async () => {
+      repo.findByBookingId.mockResolvedValue(null);
+
+      await expect(service.captureForDamage('booking1', 500)).rejects.toThrow(
+        NotFoundException,
+      );
+    });
+  });
+});

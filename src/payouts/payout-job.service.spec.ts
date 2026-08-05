@@ -5,6 +5,7 @@ import { PaymentStatus, TransferStatus } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
 import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
+import { DepositsService } from 'src/deposits/deposits.service';
 import { PayoutJobService } from './payout-job.service';
 import { PayoutsRepository, ALREADY_CLAIMED } from './payouts.repository';
 
@@ -21,6 +22,7 @@ describe('PayoutJobService', () => {
     markFailed: jest.Mock;
   };
   let ledgerRepo: { recordRelease: jest.Mock };
+  let depositsService: { autoRelease: jest.Mock };
   let prisma: {
     stripeAccount: { findUnique: jest.Mock };
     $transaction: jest.Mock;
@@ -51,6 +53,7 @@ describe('PayoutJobService', () => {
       markFailed: jest.fn(),
     };
     ledgerRepo = { recordRelease: jest.fn() };
+    depositsService = { autoRelease: jest.fn().mockResolvedValue(undefined) };
     prisma = {
       stripeAccount: {
         findUnique: jest.fn().mockResolvedValue({
@@ -69,6 +72,7 @@ describe('PayoutJobService', () => {
         { provide: STRIPE_CLIENT, useValue: stripe },
         { provide: PayoutsRepository, useValue: payoutsRepo },
         { provide: LedgerRepository, useValue: ledgerRepo },
+        { provide: DepositsService, useValue: depositsService },
         { provide: PrismaService, useValue: prisma },
         {
           provide: ConfigService,
@@ -111,6 +115,22 @@ describe('PayoutJobService', () => {
       'eur',
       prisma,
     );
+    expect(depositsService.autoRelease).toHaveBeenCalledWith('booking1');
+  });
+
+  it('does not let a deposit auto-release failure affect the already-succeeded payout', async () => {
+    payoutsRepo.findDuePayments.mockResolvedValue([basePayment]);
+    payoutsRepo.claimNew.mockResolvedValue({ id: 'transfer1', attempts: 1 });
+    stripe.paymentIntents.retrieve.mockResolvedValue({
+      latest_charge: 'ch_1',
+    });
+    stripe.transfers.create.mockResolvedValue({ id: 'tr_1' });
+    depositsService.autoRelease.mockRejectedValue(new Error('stripe down'));
+
+    await expect(service.run()).resolves.not.toThrow();
+
+    expect(stripe.transfers.create).toHaveBeenCalledTimes(1);
+    expect(payoutsRepo.markFailed).not.toHaveBeenCalled();
   });
 
   it('skips a payment whose TransferRecord was already claimed by another run', async () => {
