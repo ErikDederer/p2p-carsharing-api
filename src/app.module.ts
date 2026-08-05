@@ -3,6 +3,7 @@ import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { HttpExceptionFilter } from './common/filters/http-exception.filter';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { ConfigModule } from '@nestjs/config';
+import { ScheduleModule } from '@nestjs/schedule';
 import { LoggerModule } from 'nestjs-pino';
 import { AuthModule } from './auth/auth.module';
 import { CarModule } from './car/car.module';
@@ -19,10 +20,13 @@ import { CloudinaryModule } from './common/cloudinary/cloudinary.module';
 import { StripeModule } from './common/stripe/stripe.module';
 import { ConnectModule } from './connect/connect.module';
 import { PaymentsModule } from './payments/payments.module';
+import { PayoutsModule } from './payouts/payouts.module';
+import { LedgerModule } from './common/ledger/ledger.module';
 
 @Module({
   imports: [
     ConfigModule.forRoot({ isGlobal: true }),
+    ScheduleModule.forRoot(),
     LoggerModule.forRoot({
       pinoHttp: {
         customSuccessMessage: (req, res, responseTime) =>
@@ -68,6 +72,8 @@ import { PaymentsModule } from './payments/payments.module';
     StripeModule,
     ConnectModule,
     PaymentsModule,
+    PayoutsModule,
+    LedgerModule,
   ],
   controllers: [],
   providers: [

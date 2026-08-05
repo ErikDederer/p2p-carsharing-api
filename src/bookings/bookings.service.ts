@@ -4,13 +4,17 @@ import {
   BadRequestException,
   ForbiddenException,
 } from '@nestjs/common';
-import { BookingStatus, PeriodType } from '@prisma/client';
+import { ConfigService } from '@nestjs/config';
+import { BookingStatus, PaymentStatus, PeriodType } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
 import { CreateBookingDto } from './dto/create-bookings.dto';
 
 @Injectable()
 export class BookingsService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private readonly config: ConfigService,
+  ) {}
 
   // 1. Create a new booking request
   // Changed arguments order to match controller call: (userId, createBookingDto)
@@ -334,9 +338,36 @@ export class BookingsService {
       );
     }
 
-    return this.prisma.booking.update({
-      where: { id: bookingId },
-      data: { bookingStatus: BookingStatus.COMPLETED },
+    // The payout hold/dispute window only makes sense once the renter has
+    // actually paid — a booking can't be "completed" for payout purposes
+    // while its Payment is still unpaid/failed.
+    const payment = await this.prisma.payment.findUnique({
+      where: { bookingId },
     });
+    if (!payment || payment.status !== PaymentStatus.HELD) {
+      throw new BadRequestException(
+        'This booking must be paid before it can be completed',
+      );
+    }
+
+    const payoutHoldHours = Number(
+      this.config.get<string>('PAYOUT_HOLD_HOURS', '48'),
+    );
+    const disputeWindowEndsAt = new Date(
+      Date.now() + payoutHoldHours * 60 * 60 * 1000,
+    );
+
+    const [updatedBooking] = await this.prisma.$transaction([
+      this.prisma.booking.update({
+        where: { id: bookingId },
+        data: { bookingStatus: BookingStatus.COMPLETED },
+      }),
+      this.prisma.payment.update({
+        where: { id: payment.id },
+        data: { disputeWindowEndsAt },
+      }),
+    ]);
+
+    return updatedBooking;
   }
 }

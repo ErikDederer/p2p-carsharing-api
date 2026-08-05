@@ -9,17 +9,20 @@ import {
   WebhookEventsRepository,
   DUPLICATE_EVENT,
 } from './webhook-events.repository';
+import { LedgerRepository } from 'src/common/ledger/ledger.repository';
 
 describe('WebhookService', () => {
   let service: WebhookService;
   let stripe: { webhooks: { constructEvent: jest.Mock } };
   let webhookEventsRepo: { recordOnce: jest.Mock; markProcessed: jest.Mock };
   let paymentsRepo: { findByBookingId: jest.Mock; updateStatus: jest.Mock };
+  let ledgerRepo: { recordCapture: jest.Mock };
 
   beforeEach(async () => {
     stripe = { webhooks: { constructEvent: jest.fn() } };
     webhookEventsRepo = { recordOnce: jest.fn(), markProcessed: jest.fn() };
     paymentsRepo = { findByBookingId: jest.fn(), updateStatus: jest.fn() };
+    ledgerRepo = { recordCapture: jest.fn() };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -31,6 +34,7 @@ describe('WebhookService', () => {
         },
         { provide: WebhookEventsRepository, useValue: webhookEventsRepo },
         { provide: PaymentsRepository, useValue: paymentsRepo },
+        { provide: LedgerRepository, useValue: ledgerRepo },
       ],
     }).compile();
 
@@ -72,11 +76,13 @@ describe('WebhookService', () => {
       expect(paymentsRepo.findByBookingId).not.toHaveBeenCalled();
     });
 
-    it('moves the Payment to HELD on payment_intent.succeeded', async () => {
+    it('moves the Payment to HELD and records the capture in the ledger', async () => {
       webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we1' });
       paymentsRepo.findByBookingId.mockResolvedValue({
         id: 'payment1',
         status: PaymentStatus.CREATED,
+        amountTotal: 15000,
+        currency: 'eur',
       });
 
       await service.handle(
@@ -87,6 +93,11 @@ describe('WebhookService', () => {
         'payment1',
         PaymentStatus.HELD,
         { capturedAt: expect.any(Date) },
+      );
+      expect(ledgerRepo.recordCapture).toHaveBeenCalledWith(
+        'payment1',
+        15000,
+        'eur',
       );
       expect(webhookEventsRepo.markProcessed).toHaveBeenCalledWith('we1');
     });
@@ -103,6 +114,7 @@ describe('WebhookService', () => {
       );
 
       expect(paymentsRepo.updateStatus).not.toHaveBeenCalled();
+      expect(ledgerRepo.recordCapture).not.toHaveBeenCalled();
       expect(webhookEventsRepo.markProcessed).toHaveBeenCalledWith('we2');
     });
 

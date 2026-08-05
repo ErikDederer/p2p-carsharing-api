@@ -1,5 +1,7 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { BookingStatus, PaymentStatus } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
 import { BookingsService } from './bookings.service';
 
@@ -10,8 +12,11 @@ describe('BookingsService — Connect payout gate', () => {
     car: { findUnique: jest.Mock };
     stripeAccount: { findUnique: jest.Mock };
     slot: { findFirst: jest.Mock };
-    booking: { findFirst: jest.Mock; create: jest.Mock };
+    booking: { findFirst: jest.Mock; create: jest.Mock; findUnique: jest.Mock };
+    payment: { findUnique: jest.Mock };
+    $transaction: jest.Mock;
   };
+  let config: { get: jest.Mock };
 
   const car = {
     id: 'car1',
@@ -26,13 +31,21 @@ describe('BookingsService — Connect payout gate', () => {
       car: { findUnique: jest.fn().mockResolvedValue(car) },
       stripeAccount: { findUnique: jest.fn() },
       slot: { findFirst: jest.fn() },
-      booking: { findFirst: jest.fn(), create: jest.fn() },
+      booking: {
+        findFirst: jest.fn(),
+        create: jest.fn(),
+        findUnique: jest.fn(),
+      },
+      payment: { findUnique: jest.fn() },
+      $transaction: jest.fn(),
     };
+    config = { get: jest.fn((_key: string, fallback: unknown) => fallback) };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         BookingsService,
         { provide: PrismaService, useValue: prisma },
+        { provide: ConfigService, useValue: config },
       ],
     }).compile();
 
@@ -81,5 +94,87 @@ describe('BookingsService — Connect payout gate', () => {
     await service.createBooking('renter1', dto);
 
     expect(prisma.booking.create).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('BookingsService — completeBooking payout hook', () => {
+  let service: BookingsService;
+  let prisma: {
+    booking: { findUnique: jest.Mock; update: jest.Mock };
+    payment: { findUnique: jest.Mock; update: jest.Mock };
+    $transaction: jest.Mock;
+  };
+  let config: { get: jest.Mock };
+
+  const booking = {
+    id: 'booking1',
+    car: { ownerId: 'owner1' },
+    bookingStatus: BookingStatus.CONFIRMED,
+  };
+
+  beforeEach(async () => {
+    prisma = {
+      booking: {
+        findUnique: jest.fn().mockResolvedValue(booking),
+        update: jest.fn(),
+      },
+      payment: { findUnique: jest.fn(), update: jest.fn() },
+      $transaction: jest
+        .fn()
+        .mockImplementation((ops: unknown[]) => Promise.resolve(ops)),
+    };
+    config = { get: jest.fn((_key: string, fallback: unknown) => fallback) };
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        BookingsService,
+        { provide: PrismaService, useValue: prisma },
+        { provide: ConfigService, useValue: config },
+      ],
+    }).compile();
+
+    service = module.get(BookingsService);
+  });
+
+  it('refuses to complete a booking whose payment is not HELD', async () => {
+    prisma.payment.findUnique.mockResolvedValue(null);
+
+    await expect(service.completeBooking('booking1', 'owner1')).rejects.toThrow(
+      BadRequestException,
+    );
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('refuses to complete a booking whose payment failed', async () => {
+    prisma.payment.findUnique.mockResolvedValue({
+      id: 'payment1',
+      status: PaymentStatus.FAILED,
+    });
+
+    await expect(service.completeBooking('booking1', 'owner1')).rejects.toThrow(
+      BadRequestException,
+    );
+  });
+
+  it('sets the dispute window using PAYOUT_HOLD_HOURS once paid', async () => {
+    prisma.payment.findUnique.mockResolvedValue({
+      id: 'payment1',
+      status: PaymentStatus.HELD,
+    });
+    config.get.mockImplementation((key: string, fallback: unknown) =>
+      key === 'PAYOUT_HOLD_HOURS' ? '48' : fallback,
+    );
+
+    const before = Date.now();
+    await service.completeBooking('booking1', 'owner1');
+
+    expect(prisma.$transaction).toHaveBeenCalledTimes(1);
+    const paymentUpdateCall = prisma.payment.update.mock.calls[0][0];
+    const disputeWindowEndsAt: Date =
+      paymentUpdateCall.data.disputeWindowEndsAt;
+    const expectedMs = before + 48 * 60 * 60 * 1000;
+    expect(Math.abs(disputeWindowEndsAt.getTime() - expectedMs)).toBeLessThan(
+      5000,
+    );
   });
 });
