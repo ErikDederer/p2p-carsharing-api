@@ -32,8 +32,28 @@ export class DepositsService {
     return Number(this.config.get<string>('PAYOUT_HOLD_HOURS', '48'));
   }
 
-  private getDepositMaxHoldDays(): number {
-    return Number(this.config.get<string>('DEPOSIT_MAX_HOLD_DAYS', '25'));
+  // Requesting extended authorization requires the platform's Stripe
+  // account to be on IC+ pricing (contact Stripe support to enable it) —
+  // confirmed live that without it, confirming the PaymentIntent hard-fails
+  // with invalid_request_error rather than silently falling back despite
+  // the "if_available" qualifier. Defaults to false until that's confirmed
+  // enabled on the live account.
+  private isExtendedAuthEnabled(): boolean {
+    return (
+      this.config.get<string>('STRIPE_EXTENDED_AUTH_ENABLED', 'false') ===
+      'true'
+    );
+  }
+
+  private getMaxHoldDays(): number {
+    if (this.isExtendedAuthEnabled()) {
+      return Number(this.config.get<string>('DEPOSIT_MAX_HOLD_DAYS', '25'));
+    }
+    // Stripe's default (non-extended) authorization window for an online
+    // card payment is ~7 days — keep a safety margin under it.
+    return Number(
+      this.config.get<string>('STRIPE_STANDARD_AUTH_MAX_DAYS', '5'),
+    );
   }
 
   private buildPaymentIntentParams(
@@ -47,7 +67,8 @@ export class DepositsService {
       capture_method:
         holdStrategy === DepositHoldStrategy.AUTH_HOLD ? 'manual' : 'automatic',
       metadata: { bookingId, kind: 'deposit' },
-      ...(holdStrategy === DepositHoldStrategy.AUTH_HOLD
+      ...(holdStrategy === DepositHoldStrategy.AUTH_HOLD &&
+      this.isExtendedAuthEnabled()
         ? {
             payment_method_options: {
               card: { request_extended_authorization: 'if_available' as const },
@@ -80,7 +101,7 @@ export class DepositsService {
       new Date(),
       booking.endAt,
       this.getPayoutHoldHours(),
-      this.getDepositMaxHoldDays(),
+      this.getMaxHoldDays(),
     );
 
     const paymentIntent = await this.stripe.paymentIntents.create(
