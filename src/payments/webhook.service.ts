@@ -14,6 +14,7 @@ import {
   DUPLICATE_EVENT,
 } from './webhook-events.repository';
 import { resolvePaymentTransition } from './payment-state-machine';
+import { LedgerRepository } from 'src/common/ledger/ledger.repository';
 
 // event.type -> the Payment state this event asks us to move to.
 const PAYMENT_INTENT_TARGET_STATUS: Partial<Record<string, PaymentStatus>> = {
@@ -31,6 +32,7 @@ export class WebhookService {
     private readonly config: ConfigService,
     private readonly webhookEventsRepo: WebhookEventsRepository,
     private readonly paymentsRepo: PaymentsRepository,
+    private readonly ledgerRepo: LedgerRepository,
   ) {}
 
   verifyAndParse(rawBody: Buffer, signature: string): Stripe.Event {
@@ -116,5 +118,17 @@ export class WebhookService {
         ? { capturedAt: new Date() }
         : {},
     );
+
+    // Funds landed on the platform balance — record it in the append-only
+    // ledger. Safe to do exactly once here: this method only runs for a
+    // freshly-recorded (non-duplicate) WebhookEvent, and the state machine
+    // above already rejected an out-of-order/repeat HELD transition.
+    if (decision.nextStatus === PaymentStatus.HELD) {
+      await this.ledgerRepo.recordCapture(
+        payment.id,
+        payment.amountTotal,
+        payment.currency,
+      );
+    }
   }
 }
