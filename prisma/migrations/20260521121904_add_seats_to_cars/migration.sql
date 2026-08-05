@@ -1,0 +1,2 @@
+-- AlterTable
+ALTER TABLE "cars" ADD COLUMN "seats" INTEGER NOT NULL DEFAULT 5;

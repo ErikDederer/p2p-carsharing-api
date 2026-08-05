@@ -1,0 +1,135 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+model User {
+  id            String         @id @default(uuid(7))
+  email         String         @unique
+  hashed        String         @map("password_hash")
+  firstName     String?        @map("first_name")
+  lastName      String?        @map("last_name")
+  phone         String?
+  avatarUrl     String?        @map("avatar_url")
+  isBlocked     Boolean        @default(false) @map("is_blocked")
+  isVerified    Boolean        @default(false) @map("is_verified")
+  createdAt     DateTime       @default(now()) @map("created_at")
+  updatedAt     DateTime       @updatedAt @map("updated_at")
+  deletedAt     DateTime?      @map("deleted_at")
+  bookings      Booking[]      @relation("RenterBookings")
+  cars          Car[]
+  refreshTokens RefreshToken[]
+
+  @@map("users")
+}
+
+model Car {
+  id           String       @id @default(uuid(7))
+  ownerId      String       @map("owner_id")
+  brand        String
+  model        String
+  year         Int
+  fuelType     FuelType     @map("fuel_type")
+  transmission Transmission
+  description  String?
+  pricePerDay  Decimal      @map("price_per_day")
+  deposit      Decimal
+  address      String
+  lat          Decimal
+  lng          Decimal
+  carStatus    CarStatus    @default(active) @map("car_status")
+  deletedAt    DateTime?    @map("deleted_at")
+  createdAt    DateTime     @default(now()) @map("created_at")
+  updatedAt    DateTime     @updatedAt @map("updated_at")
+  seats        Int          @default(5)
+  bookings     Booking[]
+  photos       CarPhoto[]
+  owner        User         @relation(fields: [ownerId], references: [id])
+  slots        Slot[]
+
+  @@map("cars")
+}
+
+model CarPhoto {
+  id          String @id @default(uuid(7))
+  carId       String @map("car_id")
+  carPhotoUrl String @map("car_photo_url")
+  sortOrder   Int    @default(0) @map("sort_order")
+  car         Car    @relation(fields: [carId], references: [id])
+
+  @@map("car_photos")
+}
+
+model Slot {
+  id         String     @id @default(uuid(7))
+  carId      String     @map("car_id")
+  dateFrom   DateTime   @map("date_from")
+  dateTo     DateTime   @map("date_to")
+  periodType PeriodType @map("period_type")
+  createdAt  DateTime   @default(now()) @map("created_at")
+  car        Car        @relation(fields: [carId], references: [id])
+
+  @@map("slots")
+}
+
+model Booking {
+  id            String        @id @default(uuid(7))
+  carId         String        @map("car_id")
+  renterId      String        @map("renter_id")
+  startAt       DateTime      @map("start_at")
+  endAt         DateTime      @map("end_at")
+  totalPrice    Decimal       @map("total_price")
+  depositAmount Decimal       @map("deposit_amount")
+  bookingStatus BookingStatus @default(PENDING) @map("booking_status")
+  createdAt     DateTime      @default(now()) @map("created_at")
+  updatedAt     DateTime      @updatedAt @map("updated_at")
+  car           Car           @relation(fields: [carId], references: [id])
+  renter        User          @relation("RenterBookings", fields: [renterId], references: [id])
+
+  @@map("bookings")
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid(7))
+  userId    String    @map("user_id")
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at")
+  revokedAt DateTime? @map("revoked_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+  user      User      @relation(fields: [userId], references: [id])
+
+  @@map("refresh_tokens")
+}
+
+enum FuelType {
+  petrol
+  diesel
+  electric
+  hybrid
+}
+
+enum Transmission {
+  manual
+  automatic
+}
+
+enum CarStatus {
+  active
+  inactive
+  rented
+}
+
+enum PeriodType {
+  available
+  blocked
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  COMPLETED
+}

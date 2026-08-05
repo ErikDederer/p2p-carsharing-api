@@ -1,0 +1,57 @@
+import { Injectable } from '@nestjs/common';
+import { PrismaService } from 'prisma/prisma.service';
+import { User } from '@prisma/client';
+
+@Injectable()
+export class UsersRepository {
+  constructor(private readonly prisma: PrismaService) {}
+
+  public readonly userResponseSelect = {
+    id: true,
+    email: true,
+    firstName: true,
+    lastName: true,
+    phone: true,
+    avatarUrl: true,
+    isBlocked: true,
+    createdAt: true,
+  };
+
+  async findById(id: string) {
+    return this.prisma.user.findUnique({
+      where: { id, deletedAt: null },
+      select: this.userResponseSelect,
+    });
+  }
+
+  async findByIdWithSecrets(id: string): Promise<User | null> {
+    return this.prisma.user.findUnique({
+      where: { id, deletedAt: null },
+    });
+  }
+
+  async findByEmail(email: string): Promise<User | null> {
+    return this.prisma.user.findUnique({
+      where: { email, deletedAt: null },
+    });
+  }
+
+  async update(
+    id: string,
+    data: Partial<Omit<User, 'id' | 'createdAt' | 'hashed'>>,
+  ) {
+    return this.prisma.user.update({
+      where: { id },
+      data,
+      select: this.userResponseSelect,
+    });
+  }
+
+  async softDelete(id: string) {
+    return this.prisma.user.update({
+      where: { id },
+      data: { deletedAt: new Date() },
+      select: this.userResponseSelect,
+    });
+  }
+}

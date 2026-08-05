@@ -1,0 +1,77 @@
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { UpdateUserProfileData } from './users.update.profiles';
+import { UsersRepository } from './users.repository';
+import { CloudinaryService } from '../common/cloudinary/cloudinary.service';
+
+@Injectable()
+export class UsersService {
+  constructor(
+    private readonly repo: UsersRepository,
+    private readonly cloudinary: CloudinaryService,
+  ) {}
+
+  // what fields we want to return when fetching user data
+  private readonly userResponseSelect = {
+    id: true,
+    email: true,
+    firstName: true,
+    lastName: true,
+    phone: true,
+    avatarUrl: true,
+    isBlocked: true,
+    createdAt: true,
+  };
+
+  // get current user profile
+  async findMe(userId: string) {
+    const user = await this.repo.findById(userId);
+
+    if (!user) {
+      throw new NotFoundException('User not found');
+    }
+
+    return user;
+  }
+
+  // update user profile
+  async updateMe(userId: string, data: UpdateUserProfileData) {
+    // is the user exists?
+    await this.findMe(userId);
+
+    return this.repo.update(userId, data);
+  }
+
+  async updateAvatar(userId: string, buffer: Buffer) {
+    await this.findMe(userId);
+    const avatarUrl = await this.cloudinary.upload(buffer, {
+      folder: 'avatars',
+      public_id: userId,
+      overwrite: true,
+      transformation: [{ width: 400, height: 400, crop: 'fill' }],
+    });
+    return this.repo.update(userId, { avatarUrl });
+  }
+
+  async deleteAvatar(userId: string) {
+    const user = await this.findMe(userId);
+    if (user.avatarUrl) {
+      await this.cloudinary.delete(user.avatarUrl);
+    }
+    return this.repo.update(userId, { avatarUrl: null });
+  }
+
+  async findById(id: string) {
+    const user = await this.repo.findById(id);
+
+    if (!user) {
+      throw new NotFoundException(`User with ID ${id} not found`);
+    }
+
+    return user;
+  }
+
+  async softDelete(userId: string) {
+    await this.findMe(userId);
+    return this.repo.softDelete(userId);
+  }
+}
