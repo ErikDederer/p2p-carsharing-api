@@ -16,6 +16,8 @@ import { PrismaModule } from './prisma/prisma.module';
 import { HealthModule } from './health/health.module';
 import { ThrottlerModule, ThrottlerGuard } from '@nestjs/throttler';
 import { CloudinaryModule } from './common/cloudinary/cloudinary.module';
+import { StripeModule } from './common/stripe/stripe.module';
+import { ConnectModule } from './connect/connect.module';
 
 @Module({
   imports: [
@@ -62,6 +64,8 @@ import { CloudinaryModule } from './common/cloudinary/cloudinary.module';
     ]),
     HealthModule,
     CloudinaryModule,
+    StripeModule,
+    ConnectModule,
   ],
   controllers: [],
   providers: [

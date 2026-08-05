@@ -47,6 +47,18 @@ export class BookingsService {
       throw new BadRequestException('You cannot book your own car');
     }
 
+    // Payouts can only ever reach the owner once their Stripe Express
+    // account has an active `transfers` capability — block the booking
+    // itself rather than accepting money we won't be able to pay out later.
+    const ownerStripeAccount = await this.prisma.stripeAccount.findUnique({
+      where: { userId: car.ownerId },
+    });
+    if (!ownerStripeAccount?.transfersActive) {
+      throw new BadRequestException(
+        'This car cannot be booked yet: the owner has not completed payout onboarding.',
+      );
+    }
+
     // Check if the requested interval fully fits into an available time slot
     const availableSlot = await this.prisma.slot.findFirst({
       where: {
