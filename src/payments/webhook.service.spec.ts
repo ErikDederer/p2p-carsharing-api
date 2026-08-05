@@ -1,0 +1,145 @@
+import { Test, TestingModule } from '@nestjs/testing';
+import { ConfigService } from '@nestjs/config';
+import { BadRequestException } from '@nestjs/common';
+import { PaymentStatus } from '@prisma/client';
+import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
+import { WebhookService } from './webhook.service';
+import { PaymentsRepository } from './payments.repository';
+import {
+  WebhookEventsRepository,
+  DUPLICATE_EVENT,
+} from './webhook-events.repository';
+
+describe('WebhookService', () => {
+  let service: WebhookService;
+  let stripe: { webhooks: { constructEvent: jest.Mock } };
+  let webhookEventsRepo: { recordOnce: jest.Mock; markProcessed: jest.Mock };
+  let paymentsRepo: { findByBookingId: jest.Mock; updateStatus: jest.Mock };
+
+  beforeEach(async () => {
+    stripe = { webhooks: { constructEvent: jest.fn() } };
+    webhookEventsRepo = { recordOnce: jest.fn(), markProcessed: jest.fn() };
+    paymentsRepo = { findByBookingId: jest.fn(), updateStatus: jest.fn() };
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        WebhookService,
+        { provide: STRIPE_CLIENT, useValue: stripe },
+        {
+          provide: ConfigService,
+          useValue: { getOrThrow: jest.fn(() => 'whsec_test') },
+        },
+        { provide: WebhookEventsRepository, useValue: webhookEventsRepo },
+        { provide: PaymentsRepository, useValue: paymentsRepo },
+      ],
+    }).compile();
+
+    service = module.get(WebhookService);
+  });
+
+  describe('verifyAndParse', () => {
+    it('throws BadRequestException when the signature is invalid', () => {
+      stripe.webhooks.constructEvent.mockImplementation(() => {
+        throw new Error('signature mismatch');
+      });
+
+      expect(() =>
+        service.verifyAndParse(Buffer.from('{}'), 'bad-sig'),
+      ).toThrow(BadRequestException);
+    });
+  });
+
+  describe('handle', () => {
+    const paymentIntentEvent = (type: string, bookingId?: string): any => ({
+      id: 'evt_1',
+      type,
+      data: {
+        object: {
+          id: 'pi_1',
+          metadata: bookingId ? { bookingId } : {},
+        },
+      },
+    });
+
+    it('short-circuits on a duplicate event without touching Payment state', async () => {
+      webhookEventsRepo.recordOnce.mockResolvedValue(DUPLICATE_EVENT);
+
+      const result = await service.handle(
+        paymentIntentEvent('payment_intent.succeeded', 'booking1'),
+      );
+
+      expect(result).toEqual({ received: true, duplicate: true });
+      expect(paymentsRepo.findByBookingId).not.toHaveBeenCalled();
+    });
+
+    it('moves the Payment to HELD on payment_intent.succeeded', async () => {
+      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we1' });
+      paymentsRepo.findByBookingId.mockResolvedValue({
+        id: 'payment1',
+        status: PaymentStatus.CREATED,
+      });
+
+      await service.handle(
+        paymentIntentEvent('payment_intent.succeeded', 'booking1'),
+      );
+
+      expect(paymentsRepo.updateStatus).toHaveBeenCalledWith(
+        'payment1',
+        PaymentStatus.HELD,
+        { capturedAt: expect.any(Date) },
+      );
+      expect(webhookEventsRepo.markProcessed).toHaveBeenCalledWith('we1');
+    });
+
+    it('ignores a redelivered event that would move a terminal payment backwards', async () => {
+      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we2' });
+      paymentsRepo.findByBookingId.mockResolvedValue({
+        id: 'payment1',
+        status: PaymentStatus.HELD,
+      });
+
+      await service.handle(
+        paymentIntentEvent('payment_intent.payment_failed', 'booking1'),
+      );
+
+      expect(paymentsRepo.updateStatus).not.toHaveBeenCalled();
+      expect(webhookEventsRepo.markProcessed).toHaveBeenCalledWith('we2');
+    });
+
+    it('records the event but does not throw when no Payment exists for the booking', async () => {
+      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we3' });
+      paymentsRepo.findByBookingId.mockResolvedValue(null);
+
+      const result = await service.handle(
+        paymentIntentEvent('payment_intent.succeeded', 'booking-unknown'),
+      );
+
+      expect(result).toEqual({ received: true });
+      expect(paymentsRepo.updateStatus).not.toHaveBeenCalled();
+    });
+
+    it('ignores event types it does not handle', async () => {
+      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we4' });
+
+      await service.handle(paymentIntentEvent('charge.dispute.created'));
+
+      expect(paymentsRepo.findByBookingId).not.toHaveBeenCalled();
+      expect(webhookEventsRepo.markProcessed).toHaveBeenCalledWith('we4');
+    });
+
+    it('marks the event with an error instead of throwing when processing fails', async () => {
+      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we5' });
+      paymentsRepo.findByBookingId.mockRejectedValue(new Error('db down'));
+
+      const result = await service.handle(
+        paymentIntentEvent('payment_intent.succeeded', 'booking1'),
+      );
+
+      expect(result).toEqual({ received: true });
+      expect(webhookEventsRepo.markProcessed).toHaveBeenCalledWith(
+        'we5',
+        'db down',
+      );
+    });
+  });
+});

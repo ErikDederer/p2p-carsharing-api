@@ -3,9 +3,18 @@ import { PrismaService } from 'prisma/prisma.service';
 import { PaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
 import { PaymentsRepository } from './payments.repository';
+import { WebhookController } from './webhook.controller';
+import { WebhookService } from './webhook.service';
+import { WebhookEventsRepository } from './webhook-events.repository';
 
 @Module({
-  controllers: [PaymentsController],
-  providers: [PaymentsService, PaymentsRepository, PrismaService],
+  controllers: [PaymentsController, WebhookController],
+  providers: [
+    PaymentsService,
+    PaymentsRepository,
+    WebhookService,
+    WebhookEventsRepository,
+    PrismaService,
+  ],
 })
 export class PaymentsModule {}

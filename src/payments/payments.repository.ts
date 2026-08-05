@@ -27,4 +27,15 @@ export class PaymentsRepository {
   ) {
     return this.prisma.payment.update({ where: { id }, data });
   }
+
+  updateStatus(
+    id: string,
+    status: PaymentStatus,
+    extra: { capturedAt?: Date } = {},
+  ) {
+    return this.prisma.payment.update({
+      where: { id },
+      data: { status, ...extra },
+    });
+  }
 }

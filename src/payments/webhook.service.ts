@@ -1,0 +1,120 @@
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  Logger,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { PaymentStatus } from '@prisma/client';
+import Stripe from 'stripe';
+import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
+import { PaymentsRepository } from './payments.repository';
+import {
+  WebhookEventsRepository,
+  DUPLICATE_EVENT,
+} from './webhook-events.repository';
+import { resolvePaymentTransition } from './payment-state-machine';
+
+// event.type -> the Payment state this event asks us to move to.
+const PAYMENT_INTENT_TARGET_STATUS: Partial<Record<string, PaymentStatus>> = {
+  'payment_intent.succeeded': PaymentStatus.HELD,
+  'payment_intent.payment_failed': PaymentStatus.FAILED,
+  'payment_intent.canceled': PaymentStatus.CANCELED,
+};
+
+@Injectable()
+export class WebhookService {
+  private readonly logger = new Logger(WebhookService.name);
+
+  constructor(
+    @Inject(STRIPE_CLIENT) private readonly stripe: Stripe,
+    private readonly config: ConfigService,
+    private readonly webhookEventsRepo: WebhookEventsRepository,
+    private readonly paymentsRepo: PaymentsRepository,
+  ) {}
+
+  verifyAndParse(rawBody: Buffer, signature: string): Stripe.Event {
+    const secret = this.config.getOrThrow<string>('STRIPE_WEBHOOK_SECRET');
+    try {
+      return this.stripe.webhooks.constructEvent(rawBody, signature, secret);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'unknown error';
+      throw new BadRequestException(
+        `Invalid Stripe webhook signature: ${message}`,
+      );
+    }
+  }
+
+  // Always durably records the event first (dedup key), then processes it.
+  // A processing failure is logged onto the event row rather than turned
+  // into a non-2xx response — we've already recorded receipt, so asking
+  // Stripe to redeliver would just repeat the same failure.
+  async handle(
+    event: Stripe.Event,
+  ): Promise<{ received: true; duplicate?: true }> {
+    const recorded = await this.webhookEventsRepo.recordOnce({
+      stripeEventId: event.id,
+      type: event.type,
+      payload: event,
+    });
+
+    if (recorded === DUPLICATE_EVENT) {
+      this.logger.log(
+        `Duplicate webhook delivery ignored: ${event.id} (${event.type})`,
+      );
+      return { received: true, duplicate: true };
+    }
+
+    try {
+      await this.process(event);
+      await this.webhookEventsRepo.markProcessed(recorded.id);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'unknown error';
+      this.logger.error(
+        `Failed to process webhook ${event.id} (${event.type}): ${message}`,
+      );
+      await this.webhookEventsRepo.markProcessed(recorded.id, message);
+    }
+
+    return { received: true };
+  }
+
+  private async process(event: Stripe.Event): Promise<void> {
+    const targetStatus = PAYMENT_INTENT_TARGET_STATUS[event.type];
+    if (!targetStatus) {
+      this.logger.debug(`Ignoring unhandled event type: ${event.type}`);
+      return;
+    }
+
+    const paymentIntent = event.data.object as Stripe.PaymentIntent;
+    const bookingId = paymentIntent.metadata?.bookingId;
+    if (!bookingId) {
+      this.logger.warn(
+        `PaymentIntent ${paymentIntent.id} has no bookingId in metadata, skipping`,
+      );
+      return;
+    }
+
+    const payment = await this.paymentsRepo.findByBookingId(bookingId);
+    if (!payment) {
+      this.logger.warn(
+        `No Payment row found for booking ${bookingId}, skipping`,
+      );
+      return;
+    }
+
+    const decision = resolvePaymentTransition(payment.status, targetStatus);
+    if (!decision.apply) {
+      this.logger.debug(`Payment ${payment.id}: ${decision.reason}`);
+      return;
+    }
+
+    await this.paymentsRepo.updateStatus(
+      payment.id,
+      decision.nextStatus,
+      decision.nextStatus === PaymentStatus.HELD
+        ? { capturedAt: new Date() }
+        : {},
+    );
+  }
+}
