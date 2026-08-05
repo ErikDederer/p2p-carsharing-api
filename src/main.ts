@@ -7,7 +7,10 @@ import { Logger } from 'nestjs-pino';
 import helmet from 'helmet';
 
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  // rawBody: true keeps the untouched request bytes on req.rawBody (in
+  // addition to the parsed body) — required to verify the Stripe webhook
+  // signature, which is computed over the exact bytes Stripe sent.
+  const app = await NestFactory.create(AppModule, { rawBody: true });
 
   app.useLogger(app.get(Logger));
 
