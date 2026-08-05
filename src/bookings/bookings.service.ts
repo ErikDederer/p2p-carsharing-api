@@ -8,12 +8,14 @@ import { ConfigService } from '@nestjs/config';
 import { BookingStatus, PaymentStatus, PeriodType } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
 import { CreateBookingDto } from './dto/create-bookings.dto';
+import { CancellationService } from 'src/refunds/cancellation.service';
 
 @Injectable()
 export class BookingsService {
   constructor(
     private prisma: PrismaService,
     private readonly config: ConfigService,
+    private readonly cancellationService: CancellationService,
   ) {}
 
   // 1. Create a new booking request
@@ -313,10 +315,11 @@ export class BookingsService {
       );
     }
 
-    return this.prisma.booking.update({
-      where: { id: bookingId },
-      data: { bookingStatus: BookingStatus.CANCELLED },
-    });
+    return this.cancellationService.cancelWithRefund(
+      bookingId,
+      booking.car,
+      booking.startAt,
+    );
   }
 
   // 6. Complete a rental flow (Owner marks it completed after vehicle return)

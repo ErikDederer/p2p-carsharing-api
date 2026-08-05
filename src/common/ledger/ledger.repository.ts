@@ -15,6 +15,8 @@ export class LedgerRepository {
 
   // `tx` lets callers include the ledger write in the same DB transaction
   // as the state change it documents (e.g. the transfer + Payment update).
+  // Zero-amount lines are dropped — e.g. a cancellation fee split entirely
+  // to one side shouldn't leave a no-op $0 entry on the other.
   private write(
     lines: LedgerLine[],
     refType: string,
@@ -22,8 +24,10 @@ export class LedgerRepository {
     currency = 'eur',
     tx: Prisma.TransactionClient | PrismaService = this.prisma,
   ) {
+    const nonZero = lines.filter((line) => line.amount > 0);
+    if (nonZero.length === 0) return Promise.resolve({ count: 0 });
     return tx.ledgerEntry.createMany({
-      data: lines.map((line) => ({ ...line, refType, refId, currency })),
+      data: nonZero.map((line) => ({ ...line, refType, refId, currency })),
     });
   }
 
@@ -89,6 +93,34 @@ export class LedgerRepository {
       ],
       'TRANSFER',
       bookingId,
+      currency,
+      tx,
+    );
+  }
+
+  // Money leaving escrow back to the renter: the mirror image of
+  // recordCapture.
+  recordRefund(
+    refundId: string,
+    amount: number,
+    currency = 'eur',
+    tx?: Prisma.TransactionClient,
+  ) {
+    return this.write(
+      [
+        {
+          account: LedgerAccount.CASH_CLEARING,
+          direction: LedgerDirection.DEBIT,
+          amount,
+        },
+        {
+          account: LedgerAccount.PLATFORM_ESCROW,
+          direction: LedgerDirection.CREDIT,
+          amount,
+        },
+      ],
+      'REFUND',
+      refundId,
       currency,
       tx,
     );
