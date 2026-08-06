@@ -11,6 +11,7 @@ import { PrismaService } from 'prisma/prisma.service';
 import Stripe from 'stripe';
 import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { idempotencyKey } from 'src/common/stripe/idempotency-key.util';
+import { ERROR_CODES } from 'src/common/errors/error-codes';
 import { PaymentsRepository } from './payments.repository';
 import { calculatePlatformFee } from './fee-calculator';
 
@@ -46,7 +47,10 @@ export class PaymentsService {
       throw new ForbiddenException('This is not your booking');
     }
     if (booking.bookingStatus !== BookingStatus.CONFIRMED) {
-      throw new BadRequestException('Only confirmed bookings can be paid for');
+      throw new BadRequestException({
+        code: ERROR_CODES.BOOKING_NOT_CONFIRMED,
+        message: 'Only confirmed bookings can be paid for',
+      });
     }
 
     const existing = await this.repo.findByBookingId(bookingId);
@@ -94,7 +98,10 @@ export class PaymentsService {
     if (!existing) throw new NotFoundException('Payment not found');
 
     if (ALREADY_PAID_STATUSES.includes(existing.status)) {
-      throw new BadRequestException('This booking has already been paid');
+      throw new BadRequestException({
+        code: ERROR_CODES.BOOKING_ALREADY_PAID,
+        message: 'This booking has already been paid',
+      });
     }
 
     const paymentIntent = await this.stripe.paymentIntents.retrieve(
@@ -102,9 +109,11 @@ export class PaymentsService {
     );
 
     if (paymentIntent.status === 'succeeded') {
-      throw new BadRequestException(
-        'This booking has already been paid — confirmation is still processing',
-      );
+      throw new BadRequestException({
+        code: ERROR_CODES.PAYMENT_STILL_PROCESSING,
+        message:
+          'This booking has already been paid — confirmation is still processing',
+      });
     }
 
     if (paymentIntent.status !== 'canceled') {

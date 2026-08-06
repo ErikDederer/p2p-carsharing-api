@@ -9,6 +9,7 @@ import { BookingStatus, PaymentStatus, PeriodType } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
 import { CreateBookingDto } from './dto/create-bookings.dto';
 import { CancellationService } from 'src/refunds/cancellation.service';
+import { ERROR_CODES } from 'src/common/errors/error-codes';
 
 @Injectable()
 export class BookingsService {
@@ -60,9 +61,11 @@ export class BookingsService {
       where: { userId: car.ownerId },
     });
     if (!ownerStripeAccount?.transfersActive) {
-      throw new BadRequestException(
-        'This car cannot be booked yet: the owner has not completed payout onboarding.',
-      );
+      throw new BadRequestException({
+        code: ERROR_CODES.CONNECT_ONBOARDING_INCOMPLETE,
+        message:
+          'This car cannot be booked yet: the owner has not completed payout onboarding.',
+      });
     }
 
     // Check if the requested interval fully fits into an available time slot
