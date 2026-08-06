@@ -16,6 +16,7 @@ import Stripe from 'stripe';
 import { PrismaService } from 'prisma/prisma.service';
 import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { idempotencyKey } from 'src/common/stripe/idempotency-key.util';
+import { ERROR_CODES } from 'src/common/errors/error-codes';
 import { DepositsRepository } from './deposits.repository';
 import { decideDepositHoldStrategy } from './deposit-hold-strategy';
 
@@ -129,9 +130,10 @@ export class DepositsService {
       existing.status !== DepositStatus.AUTHORIZED &&
       existing.status !== DepositStatus.CHARGED
     ) {
-      throw new BadRequestException(
-        `Deposit for this booking is already ${existing.status}`,
-      );
+      throw new BadRequestException({
+        code: ERROR_CODES.DEPOSIT_ALREADY_RESOLVED,
+        message: `Deposit for this booking is already ${existing.status}`,
+      });
     }
 
     const paymentIntent = await this.stripe.paymentIntents.retrieve(
