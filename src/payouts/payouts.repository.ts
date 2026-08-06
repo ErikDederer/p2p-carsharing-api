@@ -86,10 +86,13 @@ export class PayoutsRepository {
     });
   }
 
+  // `booking.car` gives the dashboard a readable label for the row;
+  // `booking.payment` carries disputeWindowEndsAt/releasedAt, the release
+  // date the payouts UI shows per payout.
   findByOwnerId(ownerId: string) {
     return this.prisma.transferRecord.findMany({
       where: { booking: { car: { ownerId } } },
-      include: { booking: true },
+      include: { booking: { include: { car: true, payment: true } } },
       orderBy: { createdAt: 'desc' },
     });
   }
