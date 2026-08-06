@@ -1,5 +1,9 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ForbiddenException,
+  NotFoundException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { BookingStatus, PaymentStatus } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
@@ -250,5 +254,59 @@ describe('BookingsService — cancelBooking', () => {
     await service.cancelBooking('booking1', 'owner1');
 
     expect(cancellationService.cancelWithRefund).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('BookingsService — getBookingById', () => {
+  let service: BookingsService;
+  let prisma: { booking: { findUnique: jest.Mock } };
+
+  const booking = {
+    id: 'booking1',
+    renterId: 'renter1',
+    car: { ownerId: 'owner1' },
+    payment: null,
+    deposit: null,
+  };
+
+  beforeEach(async () => {
+    prisma = { booking: { findUnique: jest.fn().mockResolvedValue(booking) } };
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        BookingsService,
+        { provide: PrismaService, useValue: prisma },
+        { provide: ConfigService, useValue: { get: jest.fn() } },
+        { provide: CancellationService, useValue: {} },
+      ],
+    }).compile();
+
+    service = module.get(BookingsService);
+  });
+
+  it('returns the booking for the renter who made it', async () => {
+    await expect(
+      service.getBookingById('booking1', 'renter1'),
+    ).resolves.toEqual(booking);
+  });
+
+  it('returns the booking for the car owner', async () => {
+    await expect(service.getBookingById('booking1', 'owner1')).resolves.toEqual(
+      booking,
+    );
+  });
+
+  it('rejects a user who is neither the renter nor the owner', async () => {
+    await expect(
+      service.getBookingById('booking1', 'someone-else'),
+    ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('404s when the booking does not exist', async () => {
+    prisma.booking.findUnique.mockResolvedValue(null);
+
+    await expect(service.getBookingById('missing', 'renter1')).rejects.toThrow(
+      NotFoundException,
+    );
   });
 });

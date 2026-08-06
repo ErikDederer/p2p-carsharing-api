@@ -169,6 +169,51 @@ export class BookingsService {
       },
     }));
   }
+
+  // 2b. Get a single booking — used by the checkout/payment-status screen.
+  // Visible to the renter who made it and the owner of the car; anyone
+  // else gets a 403 rather than a 404 to avoid leaking whether the id exists.
+  async getBookingById(bookingId: string, userId: string) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: {
+        car: {
+          include: {
+            photos: true,
+            owner: {
+              select: {
+                id: true,
+                firstName: true,
+                lastName: true,
+                email: true,
+                phone: true,
+              },
+            },
+          },
+        },
+        renter: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            email: true,
+            phone: true,
+          },
+        },
+        payment: true,
+        deposit: true,
+      },
+    });
+
+    if (!booking) throw new NotFoundException('Booking not found');
+
+    if (booking.renterId !== userId && booking.car.ownerId !== userId) {
+      throw new ForbiddenException('This is not your booking');
+    }
+
+    return booking;
+  }
+
   // 3. Get booking requests received for the user's fleet
   async getBookingStats(userId: string) {
     const [

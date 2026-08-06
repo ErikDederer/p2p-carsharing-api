@@ -69,6 +69,25 @@ export class BookingsController {
     return this.bookingsService.getIncomingBookings(userId);
   }
 
+  // Must stay below the literal /stats, /my, /incoming routes above —
+  // Nest matches GET routes in registration order, so a /:id registered
+  // earlier would shadow them (e.g. swallow GET /bookings/my as id="my").
+  @Get('/:id')
+  @ApiOperation({
+    summary: 'Get a single booking (renter or car owner only)',
+  })
+  @ApiResponse({
+    status: 200,
+    description: 'Booking with car, payment and deposit',
+  })
+  @ApiResponse({ status: 400, description: 'Invalid UUID' })
+  @ApiResponse({ status: 403, description: 'Forbidden — not your booking' })
+  @ApiResponse({ status: 404, description: 'Booking not found' })
+  getBooking(@Param('id', ParseUUIDPipe) id: string, @CurrentUser() user: any) {
+    const userId = user.id || user.sub;
+    return this.bookingsService.getBookingById(id, userId);
+  }
+
   @Patch('/:id/confirm')
   @ApiOperation({ summary: 'Confirm a pending booking' })
   @ApiResponse({ status: 200, description: 'Booking confirmed' })
