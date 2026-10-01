@@ -1,6 +1,10 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
-import { CancellationPolicy, PaymentStatus } from '@prisma/client';
+import {
+  BookingActor,
+  CancellationPolicy,
+  PaymentStatus,
+} from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
 import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
@@ -18,7 +22,11 @@ describe('CancellationService', () => {
     payment: { findUnique: jest.Mock; update: jest.Mock };
     stripeAccount: { findUnique: jest.Mock };
     $transaction: jest.Mock;
-    booking: { update: jest.Mock };
+    booking: {
+      update: jest.Mock;
+      updateMany: jest.Mock;
+      findUniqueOrThrow: jest.Mock;
+    };
     transferRecord: { create: jest.Mock };
   };
   let ledgerRepo: { recordRefund: jest.Mock; recordRelease: jest.Mock };
@@ -42,7 +50,11 @@ describe('CancellationService', () => {
       payment: { findUnique: jest.fn(), update: jest.fn() },
       stripeAccount: { findUnique: jest.fn() },
       $transaction: jest.fn().mockImplementation((fn: any) => fn(prisma)),
-      booking: { update: jest.fn().mockResolvedValue({ id: 'booking1' }) },
+      booking: {
+        update: jest.fn().mockResolvedValue({ id: 'booking1' }),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUniqueOrThrow: jest.fn().mockResolvedValue({ id: 'booking1' }),
+      },
       transferRecord: { create: jest.fn() },
     };
     ledgerRepo = { recordRefund: jest.fn(), recordRelease: jest.fn() };
@@ -76,11 +88,23 @@ describe('CancellationService', () => {
   it('just cancels the booking when there is no captured payment', async () => {
     prisma.payment.findUnique.mockResolvedValue(null);
 
-    await service.cancelWithRefund('booking1', car, startAt);
+    await service.cancelWithRefund(
+      'booking1',
+      car,
+      startAt,
+      BookingActor.RENTER,
+    );
 
-    expect(prisma.booking.update).toHaveBeenCalledWith({
-      where: { id: 'booking1' },
-      data: { bookingStatus: 'CANCELLED' },
+    expect(prisma.booking.updateMany).toHaveBeenCalledWith({
+      where: {
+        id: 'booking1',
+        bookingStatus: { in: ['PENDING', 'CONFIRMED'] },
+      },
+      data: {
+        bookingStatus: 'CANCELLED',
+        cancelledAt: expect.any(Date) as Date,
+        cancelledBy: BookingActor.RENTER,
+      },
     });
     expect(stripe.refunds.create).not.toHaveBeenCalled();
   });
@@ -100,7 +124,12 @@ describe('CancellationService', () => {
     });
     refundsRepo.create.mockResolvedValue({ id: 'refund1' });
 
-    await service.cancelWithRefund('booking1', car, startAt);
+    await service.cancelWithRefund(
+      'booking1',
+      car,
+      startAt,
+      BookingActor.RENTER,
+    );
 
     expect(stripe.refunds.create).toHaveBeenCalledWith(
       { payment_intent: 'pi_1', amount: 20000 },
@@ -136,7 +165,12 @@ describe('CancellationService', () => {
     stripe.paymentIntents.retrieve.mockResolvedValue({ latest_charge: 'ch_1' });
     stripe.transfers.create.mockResolvedValue({ id: 'tr_1' });
 
-    await service.cancelWithRefund('booking1', car, startAt);
+    await service.cancelWithRefund(
+      'booking1',
+      car,
+      startAt,
+      BookingActor.RENTER,
+    );
 
     expect(stripe.refunds.create).not.toHaveBeenCalled();
     expect(stripe.transfers.create).toHaveBeenCalledWith(
@@ -184,7 +218,12 @@ describe('CancellationService', () => {
       transfersActive: false,
     });
 
-    await service.cancelWithRefund('booking1', car, startAt);
+    await service.cancelWithRefund(
+      'booking1',
+      car,
+      startAt,
+      BookingActor.RENTER,
+    );
 
     expect(stripe.transfers.create).not.toHaveBeenCalled();
     expect(prisma.transferRecord.create).not.toHaveBeenCalled();
@@ -219,7 +258,12 @@ describe('CancellationService', () => {
     stripe.paymentIntents.retrieve.mockResolvedValue({ latest_charge: 'ch_1' });
     stripe.transfers.create.mockResolvedValue({ id: 'tr_1' });
 
-    await service.cancelWithRefund('booking1', car, startAt);
+    await service.cancelWithRefund(
+      'booking1',
+      car,
+      startAt,
+      BookingActor.RENTER,
+    );
 
     expect(stripe.refunds.create).toHaveBeenCalledWith(
       { payment_intent: 'pi_1', amount: 10000 },

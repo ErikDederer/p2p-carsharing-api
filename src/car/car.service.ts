@@ -4,7 +4,9 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { BookingStatus } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
+import { ERROR_CODES } from 'src/common/errors/error-codes';
 import { CarRepository } from './car.repository';
 import { CreateCarDto } from './dto/car.create.dto';
 import { UpdateCarDto } from './dto/car.update.dto';
@@ -44,10 +46,29 @@ export class CarService {
     return this.repo.search(dto);
   }
 
+  // A listing with a confirmed or running rental can't disappear under the
+  // renter — the owner has to cancel those bookings first. Unanswered
+  // PENDING requests don't block deletion; they can no longer be confirmed
+  // and expire on their own.
   async delete(id: string) {
     const car = await this.repo.findById(id);
     if (!car) {
       throw new NotFoundException(`Car with id ${id} not found`);
+    }
+    const activeBookings = await this.prisma.booking.count({
+      where: {
+        carId: id,
+        bookingStatus: {
+          in: [BookingStatus.CONFIRMED, BookingStatus.IN_PROGRESS],
+        },
+      },
+    });
+    if (activeBookings > 0) {
+      throw new BadRequestException({
+        code: ERROR_CODES.CAR_HAS_ACTIVE_BOOKINGS,
+        message:
+          'This car has confirmed or ongoing bookings. Cancel them before deleting the car.',
+      });
     }
     return this.repo.softDelete(id);
   }

@@ -54,10 +54,25 @@ export class PaymentsService {
     }
 
     const existing = await this.repo.findByBookingId(bookingId);
+    if (existing && ALREADY_PAID_STATUSES.includes(existing.status)) {
+      return this.resumeCheckout(existing, bookingId);
+    }
+
+    // Unpaid past the deadline: the expiry job will release the dates, so
+    // don't let a new payment attempt start now.
+    if (booking.paymentDueAt && booking.paymentDueAt <= new Date()) {
+      throw new BadRequestException({
+        code: ERROR_CODES.BOOKING_PAYMENT_EXPIRED,
+        message: 'The payment deadline for this booking has passed',
+      });
+    }
+
     if (existing) return this.resumeCheckout(existing, bookingId);
 
-    const currency = 'eur';
-    const amountTotal = Math.round(Number(booking.totalPrice) * 100);
+    // Amount and currency come from the booking snapshot — never from the
+    // current listing price.
+    const currency = booking.currency;
+    const amountTotal = booking.totalPriceCents;
     const { platformFeeAmount, ownerAmount } = calculatePlatformFee(
       amountTotal,
       this.getPlatformFeeBps(),

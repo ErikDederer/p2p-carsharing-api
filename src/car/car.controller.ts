@@ -89,7 +89,7 @@ export class CarController {
   @ApiOperation({
     summary: 'Get availability calendar data for a car',
     description:
-      'Returns occupied booking periods (PENDING and CONFIRMED) and availability slots (available and blocked) without private user data.',
+      'Returns occupied booking periods (PENDING, CONFIRMED and IN_PROGRESS) and availability slots (available and blocked) without private user data.',
   })
   @ApiResponse({
     status: 200,
