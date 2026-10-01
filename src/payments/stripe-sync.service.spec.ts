@@ -1,0 +1,423 @@
+import {
+  BookingStatus,
+  DepositHoldStrategy,
+  DepositStatus,
+  PaymentStatus,
+} from '@prisma/client';
+import Stripe from 'stripe';
+import { PrismaService } from 'prisma/prisma.service';
+import { LedgerRepository } from 'src/common/ledger/ledger.repository';
+import { StripeSyncService } from './stripe-sync.service';
+import { PermanentWebhookError } from './webhook-errors';
+
+describe('StripeSyncService', () => {
+  let service: StripeSyncService;
+  let stripe: {
+    paymentIntents: { retrieve: jest.Mock };
+    refunds: { retrieve: jest.Mock };
+    disputes: { retrieve: jest.Mock };
+    accounts: { retrieve: jest.Mock };
+  };
+  let prisma: {
+    payment: {
+      findUnique: jest.Mock;
+      updateMany: jest.Mock;
+      update: jest.Mock;
+    };
+    deposit: { findUnique: jest.Mock; updateMany: jest.Mock };
+    booking: { findUnique: jest.Mock };
+    refund: { findUnique: jest.Mock; updateMany: jest.Mock };
+    stripeAccount: { updateMany: jest.Mock };
+    $transaction: jest.Mock;
+  };
+  let ledger: { recordCapture: jest.Mock; recordRefundReversal: jest.Mock };
+
+  const payment = {
+    id: 'pay1',
+    bookingId: 'b1',
+    stripePaymentIntentId: 'pi_1',
+    amountTotal: 15000,
+    currency: 'eur',
+    status: PaymentStatus.CREATED,
+    disputedAt: null,
+  };
+  const intent = (patch: Partial<Stripe.PaymentIntent> = {}) =>
+    ({
+      id: 'pi_1',
+      amount: 15000,
+      currency: 'eur',
+      status: 'succeeded',
+      metadata: { bookingId: 'b1' },
+      last_payment_error: null,
+      ...patch,
+    }) as unknown as Stripe.PaymentIntent;
+
+  beforeEach(() => {
+    stripe = {
+      paymentIntents: { retrieve: jest.fn().mockResolvedValue(intent()) },
+      refunds: { retrieve: jest.fn() },
+      disputes: { retrieve: jest.fn() },
+      accounts: { retrieve: jest.fn() },
+    };
+    prisma = {
+      payment: {
+        findUnique: jest.fn().mockResolvedValue(payment),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        update: jest.fn(),
+      },
+      deposit: {
+        findUnique: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      booking: {
+        findUnique: jest
+          .fn()
+          .mockResolvedValue({ bookingStatus: BookingStatus.CONFIRMED }),
+      },
+      refund: {
+        findUnique: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      stripeAccount: { updateMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      $transaction: jest.fn((fn: (tx: unknown) => unknown) => fn(prisma)),
+    };
+    ledger = { recordCapture: jest.fn(), recordRefundReversal: jest.fn() };
+    service = new StripeSyncService(
+      stripe as unknown as Stripe,
+      prisma as unknown as PrismaService,
+      ledger as unknown as LedgerRepository,
+    );
+  });
+
+  describe('rental PaymentIntent', () => {
+    it('moves to HELD and records the capture once, in the same transaction', async () => {
+      await service.syncPaymentIntent('pi_1');
+
+      expect(prisma.payment.updateMany).toHaveBeenCalledWith({
+        where: { id: 'pay1', status: PaymentStatus.CREATED },
+        data: {
+          status: PaymentStatus.HELD,
+          capturedAt: expect.any(Date) as Date,
+        },
+      });
+      expect(ledger.recordCapture).toHaveBeenCalledWith(
+        'pay1',
+        15000,
+        'eur',
+        prisma,
+      );
+    });
+
+    it('reads the current object from Stripe, not the event snapshot (out-of-order safe)', async () => {
+      // A late "payment_failed" event arrives, but the intent has since
+      // succeeded — the current state wins.
+      await service.syncPaymentIntent('pi_1');
+
+      expect(stripe.paymentIntents.retrieve).toHaveBeenCalledWith('pi_1');
+      expect(prisma.payment.updateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            status: PaymentStatus.HELD,
+          }) as object,
+        }),
+      );
+    });
+
+    it('never moves a settled payment backwards', async () => {
+      prisma.payment.findUnique.mockResolvedValue({
+        ...payment,
+        status: PaymentStatus.HELD,
+      });
+      stripe.paymentIntents.retrieve.mockResolvedValue(
+        intent({ status: 'canceled' }),
+      );
+
+      await service.syncPaymentIntent('pi_1');
+
+      expect(prisma.payment.updateMany).not.toHaveBeenCalled();
+      expect(ledger.recordCapture).not.toHaveBeenCalled();
+    });
+
+    it('is a no-op on a duplicate (already HELD)', async () => {
+      prisma.payment.findUnique.mockResolvedValue({
+        ...payment,
+        status: PaymentStatus.HELD,
+      });
+
+      await service.syncPaymentIntent('pi_1');
+
+      expect(ledger.recordCapture).not.toHaveBeenCalled();
+    });
+
+    it('retries instead of double-writing when a concurrent sync won the race', async () => {
+      prisma.payment.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(service.syncPaymentIntent('pi_1')).rejects.toThrow(
+        /changed concurrently/,
+      );
+      expect(ledger.recordCapture).not.toHaveBeenCalled();
+    });
+
+    it('maps a failed attempt to FAILED and processing to PROCESSING', async () => {
+      stripe.paymentIntents.retrieve.mockResolvedValueOnce(
+        intent({
+          status: 'requires_payment_method',
+          last_payment_error: { code: 'card_declined' } as never,
+        }),
+      );
+      await service.syncPaymentIntent('pi_1');
+      expect(prisma.payment.updateMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({ data: { status: PaymentStatus.FAILED } }),
+      );
+
+      stripe.paymentIntents.retrieve.mockResolvedValueOnce(
+        intent({ status: 'processing' }),
+      );
+      await service.syncPaymentIntent('pi_1');
+      expect(prisma.payment.updateMany).toHaveBeenLastCalledWith(
+        expect.objectContaining({ data: { status: PaymentStatus.PROCESSING } }),
+      );
+    });
+
+    it('asks for a retry when the webhook arrives before the Payment row exists', async () => {
+      prisma.payment.findUnique
+        .mockResolvedValueOnce(null) // by PaymentIntent id
+        .mockResolvedValueOnce(null); // by booking id
+
+      await expect(service.syncPaymentIntent('pi_1')).rejects.toThrow(
+        /No Payment row yet/,
+      );
+      await expect(
+        service.syncPaymentIntent('pi_1').catch((e: unknown) => e),
+      ).resolves.not.toBeInstanceOf(PermanentWebhookError);
+    });
+
+    it('ignores a stale event of a replaced, canceled PaymentIntent', async () => {
+      stripe.paymentIntents.retrieve.mockResolvedValue(
+        intent({ id: 'pi_old', status: 'canceled' }),
+      );
+      prisma.payment.findUnique
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ ...payment, stripePaymentIntentId: 'pi_new' });
+
+      await service.syncPaymentIntent('pi_old');
+
+      expect(prisma.payment.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('escalates money captured on a replaced PaymentIntent', async () => {
+      stripe.paymentIntents.retrieve.mockResolvedValue(
+        intent({ id: 'pi_old', status: 'succeeded' }),
+      );
+      prisma.payment.findUnique
+        .mockResolvedValueOnce(null)
+        .mockResolvedValueOnce({ ...payment, stripePaymentIntentId: 'pi_new' });
+
+      await expect(service.syncPaymentIntent('pi_old')).rejects.toBeInstanceOf(
+        PermanentWebhookError,
+      );
+    });
+
+    it.each([
+      ['amount', { amount: 1 }],
+      ['currency', { currency: 'usd' }],
+      ['booking', { metadata: { bookingId: 'other' } }],
+    ])('rejects a %s mismatch permanently', async (_label, patch) => {
+      stripe.paymentIntents.retrieve.mockResolvedValue(intent(patch));
+
+      await expect(service.syncPaymentIntent('pi_1')).rejects.toBeInstanceOf(
+        PermanentWebhookError,
+      );
+      expect(prisma.payment.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('ignores PaymentIntents that are not ours', async () => {
+      stripe.paymentIntents.retrieve.mockResolvedValue(
+        intent({ metadata: {} }),
+      );
+      prisma.payment.findUnique.mockResolvedValue(null);
+
+      await expect(service.syncPaymentIntent('pi_x')).resolves.toBeUndefined();
+    });
+  });
+
+  describe('deposit PaymentIntent', () => {
+    const deposit = {
+      id: 'dep1',
+      bookingId: 'b1',
+      stripePaymentIntentId: 'pi_dep',
+      amount: 30000,
+      status: DepositStatus.AUTHORIZED,
+      holdStrategy: DepositHoldStrategy.CHARGE_AND_REFUND,
+    };
+
+    beforeEach(() => {
+      prisma.deposit.findUnique.mockResolvedValue(deposit);
+      stripe.paymentIntents.retrieve.mockResolvedValue(
+        intent({
+          id: 'pi_dep',
+          amount: 30000,
+          metadata: { bookingId: 'b1', kind: 'deposit' },
+        }),
+      );
+    });
+
+    it('routes kind=deposit to the Deposit, never the Payment', async () => {
+      await service.syncPaymentIntent('pi_dep');
+
+      expect(prisma.deposit.updateMany).toHaveBeenCalledWith({
+        where: { id: 'dep1', status: DepositStatus.AUTHORIZED },
+        data: { status: DepositStatus.CHARGED },
+      });
+      expect(prisma.payment.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('does not clobber a deposit that already left AUTHORIZED', async () => {
+      prisma.deposit.findUnique.mockResolvedValue({
+        ...deposit,
+        status: DepositStatus.RELEASED,
+      });
+
+      await service.syncPaymentIntent('pi_dep');
+
+      expect(prisma.deposit.updateMany).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('refunds', () => {
+    const local = {
+      id: 'r1',
+      stripeRefundId: 're_1',
+      amount: 5000,
+      status: 'pending',
+      payment: { currency: 'eur' },
+    };
+
+    beforeEach(() => prisma.refund.findUnique.mockResolvedValue(local));
+
+    it('updates the status from Stripe (accepted != completed)', async () => {
+      stripe.refunds.retrieve.mockResolvedValue({ status: 'succeeded' });
+
+      await service.syncRefund('re_1');
+
+      expect(prisma.refund.updateMany).toHaveBeenCalledWith({
+        where: { id: 'r1', status: 'pending' },
+        data: { status: 'succeeded' },
+      });
+      expect(ledger.recordRefundReversal).not.toHaveBeenCalled();
+    });
+
+    it('reverses the ledger entry when the refund failed', async () => {
+      stripe.refunds.retrieve.mockResolvedValue({
+        status: 'failed',
+        failure_reason: 'expired_or_canceled_card',
+      });
+
+      await service.syncRefund('re_1');
+
+      expect(ledger.recordRefundReversal).toHaveBeenCalledWith(
+        'r1',
+        5000,
+        'eur',
+        prisma,
+      );
+    });
+
+    it('reverses only once even if the failure is reported again', async () => {
+      prisma.refund.findUnique.mockResolvedValue({
+        ...local,
+        status: 'failed',
+      });
+      stripe.refunds.retrieve.mockResolvedValue({ status: 'failed' });
+
+      await service.syncRefund('re_1');
+
+      expect(ledger.recordRefundReversal).not.toHaveBeenCalled();
+    });
+
+    it('retries when the local Refund row is not written yet', async () => {
+      prisma.refund.findUnique.mockResolvedValue(null);
+      stripe.refunds.retrieve.mockResolvedValue({ status: 'pending' });
+
+      await expect(service.syncRefund('re_1')).rejects.toThrow(
+        /No local Refund row/,
+      );
+    });
+  });
+
+  describe('disputes', () => {
+    beforeEach(() => {
+      stripe.disputes.retrieve.mockResolvedValue({
+        id: 'dp_1',
+        status: 'needs_response',
+        payment_intent: 'pi_1',
+        created: 1_790_000_000,
+      });
+    });
+
+    it('records the dispute and freezes a not-yet-paid-out payout', async () => {
+      prisma.payment.findUnique.mockResolvedValue({
+        ...payment,
+        status: PaymentStatus.HELD,
+      });
+
+      await service.syncDispute('dp_1');
+
+      expect(prisma.payment.update).toHaveBeenCalledWith({
+        where: { id: 'pay1' },
+        data: {
+          disputeStatus: 'needs_response',
+          disputedAt: new Date(1_790_000_000 * 1000),
+        },
+      });
+      expect(prisma.payment.updateMany).toHaveBeenCalledWith({
+        where: { id: 'pay1', status: PaymentStatus.HELD },
+        data: { status: PaymentStatus.ON_HOLD },
+      });
+    });
+
+    it('does not auto-release the hold when the dispute closes', async () => {
+      stripe.disputes.retrieve.mockResolvedValue({
+        id: 'dp_1',
+        status: 'won',
+        payment_intent: 'pi_1',
+        created: 1_790_000_000,
+      });
+      prisma.payment.findUnique.mockResolvedValue({
+        ...payment,
+        status: PaymentStatus.ON_HOLD,
+        disputedAt: new Date(),
+      });
+      prisma.payment.updateMany.mockResolvedValue({ count: 0 });
+
+      await service.syncDispute('dp_1');
+
+      expect(prisma.payment.updateMany).not.toHaveBeenCalledWith(
+        expect.objectContaining({ data: { status: PaymentStatus.HELD } }),
+      );
+    });
+  });
+
+  describe('Connect accounts', () => {
+    it('stores the live transfers capability', async () => {
+      stripe.accounts.retrieve.mockResolvedValue({
+        charges_enabled: true,
+        payouts_enabled: false,
+        capabilities: { transfers: 'inactive' },
+        requirements: { currently_due: ['individual.verification.document'] },
+      });
+
+      await service.syncAccount('acct_1');
+
+      expect(prisma.stripeAccount.updateMany).toHaveBeenCalledWith({
+        where: { stripeAccountId: 'acct_1' },
+        data: {
+          chargesEnabled: true,
+          payoutsEnabled: false,
+          transfersActive: false,
+          requirementsDue: ['individual.verification.document'],
+        },
+      });
+    });
+  });
+});

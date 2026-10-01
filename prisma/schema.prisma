@@ -233,6 +233,13 @@ model Payment {
   currency              String        @default("eur")
   status                PaymentStatus @default(CREATED)
   disputeWindowEndsAt   DateTime?     @map("dispute_window_ends_at")
+  // Latest Stripe dispute status (needs_response, under_review, won, lost,
+  // ...) when the renter disputed the charge with their bank.
+  disputeStatus         String?       @map("dispute_status")
+  disputedAt            DateTime?     @map("disputed_at")
+  // Last time the reconciliation job compared this row with Stripe —
+  // used to rotate through unsettled payments fairly.
+  lastReconciledAt      DateTime?     @map("last_reconciled_at")
   capturedAt            DateTime?     @map("captured_at")
   releasedAt            DateTime?     @map("released_at")
   createdAt             DateTime      @default(now()) @map("created_at")
@@ -325,15 +332,41 @@ model LedgerEntry {
   @@map("ledger_entries")
 }
 
-model WebhookEvent {
-  id            String    @id @default(uuid(7))
-  stripeEventId String    @unique @map("stripe_event_id")
-  type          String
-  payload       Json
-  processedAt   DateTime? @map("processed_at")
-  error         String?
-  createdAt     DateTime  @default(now()) @map("created_at")
+// RECEIVED   — stored, not processed yet (we already answered Stripe 2xx)
+// PROCESSING — claimed by a worker until lockedUntil (crash-safe: a stale
+//              lock is reclaimed by the retry job)
+// PROCESSED  — applied successfully
+// FAILED     — last attempt failed, retried from nextAttemptAt
+// DEAD_LETTER — gave up (max attempts or a permanent error); an admin can
+//              requeue it via POST /admin/webhook-events/:id/retry
+enum WebhookEventStatus {
+  RECEIVED
+  PROCESSING
+  PROCESSED
+  FAILED
+  DEAD_LETTER
+}
 
+model WebhookEvent {
+  id            String             @id @default(uuid(7))
+  stripeEventId String             @unique @map("stripe_event_id")
+  type          String
+  // Connected account the event belongs to (Connect events), else null
+  account       String?
+  // id of event.data.object (PaymentIntent, Refund, Dispute, Account ...)
+  objectId      String?            @map("object_id")
+  payload       Json
+  status        WebhookEventStatus @default(RECEIVED)
+  attempts      Int                @default(0)
+  nextAttemptAt DateTime?          @map("next_attempt_at")
+  lockedUntil   DateTime?          @map("locked_until")
+  processedAt   DateTime?          @map("processed_at")
+  error         String?
+  createdAt     DateTime           @default(now()) @map("created_at")
+  updatedAt     DateTime           @default(now()) @updatedAt @map("updated_at")
+
+  @@index([status, nextAttemptAt])
+  @@index([objectId])
   @@map("webhook_events")
 }
 

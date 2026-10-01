@@ -106,3 +106,18 @@ export function insertBooking(
     },
   });
 }
+
+export async function insertPayment(
+  prisma: PrismaService,
+  data: { bookingId: string; stripePaymentIntentId: string },
+) {
+  return prisma.payment.create({
+    data: {
+      amountTotal: 10000,
+      platformFeeAmount: 2500,
+      ownerAmount: 7500,
+      currency: 'eur',
+      ...data,
+    },
+  });
+}
