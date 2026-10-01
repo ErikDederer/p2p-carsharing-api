@@ -22,7 +22,7 @@ import { memoryStorage } from 'multer';
 import { CarService } from './car.service';
 import { JwtAuthGuard } from 'src/common/guards/jwt.guard';
 import { CurrentUser } from 'src/common/decorator/current-user.decorator';
-import { type User } from '@prisma/client';
+import type { AuthUser } from 'src/auth/auth.types';
 import { Public } from '../common/decorator/public.decorator';
 import { CarSearchDto } from './car.search.dto';
 import { SearchCarsResponse } from './car.types';
@@ -56,22 +56,8 @@ export class CarController {
     status: 200,
     description: 'List of cars owned by current user',
   })
-  async getMyCars(@CurrentUser() user: User) {
-    console.log('=== CARS ME: USER OBJECT ===', user);
-
-    try {
-      if (!user || !user.id) {
-        console.error('ERROR: User or User ID is missing in request!');
-        return [];
-      }
-
-      return await this.carService.findByOwnerId(user.id);
-    } catch (error) {
-      console.error('============ CARS ME ERROR DETECTED ============');
-      console.error(error);
-      console.error('================================================');
-      throw error;
-    }
+  getMyCars(@CurrentUser() user: AuthUser) {
+    return this.carService.findByOwnerId(user.id);
   }
 
   @Public()
@@ -106,7 +92,7 @@ export class CarController {
   @ApiOperation({ summary: 'Create a new car listing' })
   @ApiResponse({ status: 201, description: 'Car created' })
   @ApiResponse({ status: 400, description: 'Validation error' })
-  createCar(@Body() dto: CreateCarDto, @CurrentUser() user: User) {
+  createCar(@Body() dto: CreateCarDto, @CurrentUser() user: AuthUser) {
     return this.carService.create({ ...dto, ownerId: user.id });
   }
 
@@ -119,7 +105,7 @@ export class CarController {
   @ApiResponse({ status: 404, description: 'Car not found' })
   async deleteCar(
     @Param('id', ParseUUIDPipe) id: string,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
   ) {
     const car = await this.carService.findById(id);
     if (car.ownerId !== user.id) {
@@ -167,7 +153,7 @@ export class CarController {
   updateCar(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: UpdateCarDto,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.carService.updateCar(id, user.id, dto);
   }
@@ -213,7 +199,7 @@ export class CarController {
   @ApiResponse({ status: 404, description: 'Car not found' })
   uploadPhotos(
     @Param('id', ParseUUIDPipe) carId: string,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
     @UploadedFiles() files: Express.Multer.File[],
   ) {
     if (!files?.length)
@@ -235,7 +221,7 @@ export class CarController {
   deletePhoto(
     @Param('carId', ParseUUIDPipe) _carId: string,
     @Param('photoId', ParseUUIDPipe) photoId: string,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.carService.deletePhoto(photoId, user.id);
   }

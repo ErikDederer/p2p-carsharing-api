@@ -1,6 +1,6 @@
 import { Controller, Get } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
-import { type User } from '@prisma/client';
+import type { AuthUser } from 'src/auth/auth.types';
 import { CurrentUser } from 'src/common/decorator/current-user.decorator';
 import { PayoutsRepository } from './payouts.repository';
 
@@ -12,7 +12,7 @@ export class PayoutsController {
 
   @Get()
   @ApiOperation({ summary: "Get the current owner's payout history" })
-  getMyPayouts(@CurrentUser() user: User) {
+  getMyPayouts(@CurrentUser() user: AuthUser) {
     return this.payoutsRepo.findByOwnerId(user.id);
   }
 }
