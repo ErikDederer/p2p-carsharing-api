@@ -250,6 +250,15 @@ model Payment {
   @@map("payments")
 }
 
+// PENDING    — PaymentIntent created, renter hasn't confirmed the card yet
+// FAILED     — card attempt declined; renter can retry with another card
+// AUTHORIZED — hold placed (manual capture, requires_capture); confirmed by Stripe
+// CHARGED    — CHARGE_AND_REFUND: amount actually charged, refunded later
+// CAPTURED   — (part of) the deposit kept for damage (capturedAmount)
+// RELEASED   — hold cancelled, nothing was charged
+// REFUNDED   — charged deposit refunded in full
+// EXPIRED    — authorization lapsed / cancelled before it was used
+// CANCELED   — booking cancelled before the deposit was secured
 enum DepositStatus {
   AUTHORIZED
   CAPTURED
@@ -257,6 +266,21 @@ enum DepositStatus {
   EXPIRED
   CHARGED
   REFUNDED
+  PENDING
+  FAILED
+  CANCELED
+}
+
+enum DepositActionType {
+  AUTHORIZED
+  CHARGED
+  FAILED
+  CAPTURED
+  RELEASED
+  REFUNDED
+  EXPIRED
+  CANCELED
+  RELEASE_FAILED
 }
 
 enum DepositHoldStrategy {
@@ -265,19 +289,48 @@ enum DepositHoldStrategy {
 }
 
 model Deposit {
-  id                    String              @id @default(uuid(7))
-  bookingId             String              @unique @map("booking_id")
-  stripePaymentIntentId String              @unique @map("stripe_payment_intent_id")
-  amount                Int
-  status                DepositStatus       @default(AUTHORIZED)
-  holdStrategy          DepositHoldStrategy @map("hold_strategy")
-  capturedAmount        Int?                @map("captured_amount")
-  releasedAt            DateTime?           @map("released_at")
-  createdAt             DateTime            @default(now()) @map("created_at")
-  updatedAt             DateTime            @updatedAt @map("updated_at")
-  booking               Booking             @relation(fields: [bookingId], references: [id])
+  id                     String              @id @default(uuid(7))
+  bookingId              String              @unique @map("booking_id")
+  stripePaymentIntentId  String              @unique @map("stripe_payment_intent_id")
+  amount                 Int
+  status                 DepositStatus       @default(PENDING)
+  holdStrategy           DepositHoldStrategy @map("hold_strategy")
+  capturedAmount         Int?                @map("captured_amount")
+  // From the charge (payment_method_details.card.capture_before): the hold
+  // can't be captured after this moment.
+  authorizationExpiresAt DateTime?           @map("authorization_expires_at")
+  // When DepositReleaseService should release/refund it (cancellation:
+  // now; completed rental: end of the payout hold window).
+  releaseDueAt           DateTime?           @map("release_due_at")
+  releaseAttempts        Int                 @default(0) @map("release_attempts")
+  lastError              String?             @map("last_error")
+  // Short lease so the release job and an admin capture never act at once
+  lockedUntil            DateTime?           @map("locked_until")
+  releasedAt             DateTime?           @map("released_at")
+  createdAt              DateTime            @default(now()) @map("created_at")
+  updatedAt              DateTime            @updatedAt @map("updated_at")
+  booking                Booking             @relation(fields: [bookingId], references: [id])
+  actions                DepositAction[]
 
+  @@index([status, releaseDueAt])
   @@map("deposits")
+}
+
+// Audit trail of everything that happened to a deposit — who (admin id, or
+// null for the system), how much, why, and the Stripe object involved.
+model DepositAction {
+  id             String            @id @default(uuid(7))
+  depositId      String            @map("deposit_id")
+  type           DepositActionType
+  amount         Int?
+  reason         String?
+  actorId        String?           @map("actor_id")
+  stripeObjectId String?           @map("stripe_object_id")
+  createdAt      DateTime          @default(now()) @map("created_at")
+  deposit        Deposit           @relation(fields: [depositId], references: [id])
+
+  @@index([depositId])
+  @@map("deposit_actions")
 }
 
 enum TransferStatus {
@@ -310,6 +363,9 @@ enum LedgerAccount {
   CASH_CLEARING
   OWNER_PAYABLE
   PLATFORM_REVENUE
+  // Deposit money actually on the platform balance (charged deposits and
+  // amounts captured for damage), separate from rental escrow.
+  DEPOSIT_HELD
 }
 
 enum LedgerDirection {

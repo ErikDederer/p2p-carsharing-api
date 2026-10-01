@@ -15,6 +15,7 @@ import { LedgerRepository } from 'src/common/ledger/ledger.repository';
 import { splitByBps } from 'src/payments/fee-calculator';
 import { calculateRefundAmount } from 'src/payments/cancellation-policy';
 import { RefundsRepository } from './refunds.repository';
+import { DepositsService } from 'src/deposits/deposits.service';
 
 @Injectable()
 export class CancellationService {
@@ -26,7 +27,20 @@ export class CancellationService {
     private readonly ledgerRepo: LedgerRepository,
     private readonly refundsRepo: RefundsRepository,
     private readonly config: ConfigService,
+    private readonly depositsService: DepositsService,
   ) {}
+
+  // A cancelled booking never keeps the renter's deposit: release / refund
+  // it now; if Stripe fails, DepositReleaseService retries it.
+  private async releaseDeposit(bookingId: string) {
+    await this.depositsService
+      .releaseNow(bookingId)
+      .catch((err) =>
+        this.logger.error(
+          `Deposit release after cancelling booking ${bookingId} failed, will retry: ${err instanceof Error ? err.message : String(err)}`,
+        ),
+      );
+  }
 
   private getCancellationFeeOwnerShareBps(): number {
     return Number(
@@ -133,9 +147,13 @@ export class CancellationService {
           cancelledBy: initiator,
         },
       });
-      return this.prisma.booking.findUniqueOrThrow({
+      const booking = await this.prisma.booking.findUniqueOrThrow({
         where: { id: bookingId },
       });
+      if (booking.bookingStatus === BookingStatus.CANCELLED) {
+        await this.releaseDeposit(bookingId);
+      }
+      return booking;
     }
 
     const refundAmount = calculateRefundAmount(
@@ -188,7 +206,7 @@ export class CancellationService {
           ? PaymentStatus.TRANSFERRED
           : PaymentStatus.PARTIALLY_REFUNDED;
 
-    return this.prisma.$transaction(async (tx) => {
+    const cancelled = await this.prisma.$transaction(async (tx) => {
       const booking = await tx.booking.update({
         where: { id: bookingId },
         data: {
@@ -247,5 +265,8 @@ export class CancellationService {
 
       return booking;
     });
+
+    await this.releaseDeposit(bookingId);
+    return cancelled;
   }
 }

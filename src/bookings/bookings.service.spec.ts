@@ -16,6 +16,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
 import { CancellationService } from 'src/refunds/cancellation.service';
+import { DepositsService } from 'src/deposits/deposits.service';
 import { BookingsService } from './bookings.service';
 
 const NOW = new Date('2026-08-01T12:00:00.000Z');
@@ -62,12 +63,14 @@ describe('BookingsService', () => {
   let prisma: Mocked;
   let config: { get: jest.Mock };
   let cancellationService: { cancelWithRefund: jest.Mock };
+  let depositsService: { scheduleRelease: jest.Mock };
 
   beforeEach(async () => {
     jest.useFakeTimers().setSystemTime(NOW);
     prisma = makePrisma();
     config = { get: jest.fn((_key: string, fallback: unknown) => fallback) };
     cancellationService = { cancelWithRefund: jest.fn() };
+    depositsService = { scheduleRelease: jest.fn() };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -75,6 +78,7 @@ describe('BookingsService', () => {
         { provide: PrismaService, useValue: prisma },
         { provide: ConfigService, useValue: config },
         { provide: CancellationService, useValue: cancellationService },
+        { provide: DepositsService, useValue: depositsService },
       ],
     }).compile();
 
@@ -574,6 +578,20 @@ describe('BookingsService', () => {
         where: { id: 'payment1' },
         data: { disputeWindowEndsAt: new Date(NOW.getTime() + 48 * HOUR) },
       });
+    });
+
+    it('schedules the deposit release for the end of the hold window, independent of the payout', async () => {
+      config.get.mockImplementation((key: string, fallback: unknown) =>
+        key === 'PAYOUT_HOLD_HOURS' ? '48' : fallback,
+      );
+
+      await service.completeBooking('b1', 'owner1');
+
+      expect(depositsService.scheduleRelease).toHaveBeenCalledWith(
+        'b1',
+        new Date(NOW.getTime() + 48 * HOUR),
+        prisma,
+      );
     });
 
     it('refuses to complete a future booking (no premature payout)', async () => {

@@ -10,6 +10,7 @@ import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
 import { CancellationService } from './cancellation.service';
 import { RefundsRepository } from './refunds.repository';
+import { DepositsService } from 'src/deposits/deposits.service';
 
 describe('CancellationService', () => {
   let service: CancellationService;
@@ -31,6 +32,7 @@ describe('CancellationService', () => {
   };
   let ledgerRepo: { recordRefund: jest.Mock; recordRelease: jest.Mock };
   let refundsRepo: { create: jest.Mock };
+  let depositsService: { releaseNow: jest.Mock };
 
   const car = {
     ownerId: 'owner1',
@@ -53,12 +55,15 @@ describe('CancellationService', () => {
       booking: {
         update: jest.fn().mockResolvedValue({ id: 'booking1' }),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-        findUniqueOrThrow: jest.fn().mockResolvedValue({ id: 'booking1' }),
+        findUniqueOrThrow: jest
+          .fn()
+          .mockResolvedValue({ id: 'booking1', bookingStatus: 'CANCELLED' }),
       },
       transferRecord: { create: jest.fn() },
     };
     ledgerRepo = { recordRefund: jest.fn(), recordRelease: jest.fn() };
     refundsRepo = { create: jest.fn() };
+    depositsService = { releaseNow: jest.fn().mockResolvedValue(undefined) };
 
     jest.useFakeTimers().setSystemTime(farFuture);
 
@@ -69,6 +74,7 @@ describe('CancellationService', () => {
         { provide: PrismaService, useValue: prisma },
         { provide: LedgerRepository, useValue: ledgerRepo },
         { provide: RefundsRepository, useValue: refundsRepo },
+        { provide: DepositsService, useValue: depositsService },
         {
           provide: ConfigService,
           useValue: {
@@ -273,5 +279,45 @@ describe('CancellationService', () => {
       where: { id: 'payment1' },
       data: { status: PaymentStatus.PARTIALLY_REFUNDED },
     });
+  });
+
+  it('releases the deposit after cancelling, whoever cancels', async () => {
+    prisma.payment.findUnique.mockResolvedValue(null);
+
+    await service.cancelWithRefund(
+      'booking1',
+      car,
+      startAt,
+      BookingActor.OWNER,
+    );
+
+    expect(depositsService.releaseNow).toHaveBeenCalledWith('booking1');
+  });
+
+  it('does not fail the cancellation when the deposit release fails (job retries)', async () => {
+    prisma.payment.findUnique.mockResolvedValue(null);
+    depositsService.releaseNow.mockRejectedValue(new Error('stripe down'));
+
+    await expect(
+      service.cancelWithRefund('booking1', car, startAt, BookingActor.RENTER),
+    ).resolves.toMatchObject({ id: 'booking1' });
+  });
+
+  it('does not touch the deposit when the booking was not cancelled (lost a race)', async () => {
+    prisma.payment.findUnique.mockResolvedValue(null);
+    prisma.booking.updateMany.mockResolvedValue({ count: 0 });
+    prisma.booking.findUniqueOrThrow.mockResolvedValue({
+      id: 'booking1',
+      bookingStatus: 'IN_PROGRESS',
+    });
+
+    await service.cancelWithRefund(
+      'booking1',
+      car,
+      startAt,
+      BookingActor.RENTER,
+    );
+
+    expect(depositsService.releaseNow).not.toHaveBeenCalled();
   });
 });

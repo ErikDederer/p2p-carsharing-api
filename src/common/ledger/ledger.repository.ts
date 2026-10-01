@@ -153,4 +153,60 @@ export class LedgerRepository {
       tx,
     );
   }
+
+  // Deposit money landed on the platform balance (a CHARGE_AND_REFUND
+  // deposit charged, or an authorization captured for damage).
+  recordDepositHeld(
+    depositId: string,
+    amount: number,
+    currency = 'eur',
+    tx?: Prisma.TransactionClient,
+  ) {
+    return this.write(
+      [
+        {
+          account: LedgerAccount.DEPOSIT_HELD,
+          direction: LedgerDirection.DEBIT,
+          amount,
+        },
+        {
+          account: LedgerAccount.CASH_CLEARING,
+          direction: LedgerDirection.CREDIT,
+          amount,
+        },
+      ],
+      'DEPOSIT',
+      depositId,
+      currency,
+      tx,
+    );
+  }
+
+  // Deposit money going back to the renter (refund of a charged deposit,
+  // or of the part not kept for damage). Mirror of recordDepositHeld.
+  recordDepositReturned(
+    depositId: string,
+    amount: number,
+    currency = 'eur',
+    tx?: Prisma.TransactionClient,
+  ) {
+    return this.write(
+      [
+        {
+          account: LedgerAccount.CASH_CLEARING,
+          direction: LedgerDirection.DEBIT,
+          amount,
+        },
+        {
+          account: LedgerAccount.DEPOSIT_HELD,
+          direction: LedgerDirection.CREDIT,
+          amount,
+        },
+      ],
+      'DEPOSIT_RETURN',
+      depositId,
+      currency,
+      tx,
+    );
+  }
 }

@@ -4,7 +4,6 @@ import { SchedulerRegistry } from '@nestjs/schedule';
 import {
   BookingActor,
   BookingStatus,
-  DepositStatus,
   PaymentStatus,
   Prisma,
 } from '@prisma/client';
@@ -12,6 +11,7 @@ import Stripe from 'stripe';
 import { PrismaService } from 'prisma/prisma.service';
 import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { idempotencyKey } from 'src/common/stripe/idempotency-key.util';
+import { DepositsService } from 'src/deposits/deposits.service';
 
 // Payment states in which no money has moved and none can move once the
 // PaymentIntent is canceled — only these bookings may be expired.
@@ -20,9 +20,6 @@ const UNPAID_PAYMENT_STATUSES: PaymentStatus[] = [
   PaymentStatus.FAILED,
   PaymentStatus.CANCELED,
 ];
-
-// Deposit states that still have a cancelable PaymentIntent behind them.
-const OPEN_DEPOSIT_STATUSES: DepositStatus[] = [DepositStatus.AUTHORIZED];
 
 const BATCH_SIZE = 100;
 
@@ -43,6 +40,7 @@ export class BookingExpiryService implements OnModuleInit {
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly schedulerRegistry: SchedulerRegistry,
+    private readonly depositsService: DepositsService,
   ) {}
 
   onModuleInit() {
@@ -118,16 +116,6 @@ export class BookingExpiryService implements OnModuleInit {
     ) {
       return;
     }
-    if (
-      booking.deposit &&
-      OPEN_DEPOSIT_STATUSES.includes(booking.deposit.status) &&
-      !(await this.cancelIntent(
-        booking.deposit.stripePaymentIntentId,
-        `deposit-expire:${booking.id}`,
-      ))
-    ) {
-      return;
-    }
 
     await this.prisma.$transaction(async (tx) => {
       const claimed = await tx.booking.updateMany({
@@ -150,15 +138,9 @@ export class BookingExpiryService implements OnModuleInit {
           data: { status: PaymentStatus.CANCELED },
         });
       }
-      if (
-        booking.deposit &&
-        OPEN_DEPOSIT_STATUSES.includes(booking.deposit.status)
-      ) {
-        await tx.deposit.updateMany({
-          where: { id: booking.deposit.id, status: booking.deposit.status },
-          data: { status: DepositStatus.EXPIRED },
-        });
-      }
+      // Any deposit (pending card or hold) is returned by the release job;
+      // it doesn't hold the dates, so it never blocks the expiry itself.
+      await this.depositsService.scheduleRelease(booking.id, now, tx);
     });
 
     this.logger.log(`Booking ${booking.id} expired: not paid in time`);

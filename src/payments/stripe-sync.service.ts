@@ -1,6 +1,8 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import {
   BookingStatus,
+  Deposit,
+  DepositActionType,
   DepositHoldStrategy,
   DepositStatus,
   PaymentStatus,
@@ -15,6 +17,19 @@ import { PermanentWebhookError } from './webhook-errors';
 // Refund states in which the money did not (and will not) leave the
 // platform.
 const REFUND_NOT_SENT = new Set(['failed', 'canceled']);
+
+// Audit entry written for each deposit state a Stripe event can cause.
+const DEPOSIT_ACTION_FOR: Record<DepositStatus, DepositActionType> = {
+  [DepositStatus.PENDING]: DepositActionType.FAILED,
+  [DepositStatus.AUTHORIZED]: DepositActionType.AUTHORIZED,
+  [DepositStatus.CHARGED]: DepositActionType.CHARGED,
+  [DepositStatus.FAILED]: DepositActionType.FAILED,
+  [DepositStatus.CANCELED]: DepositActionType.CANCELED,
+  [DepositStatus.EXPIRED]: DepositActionType.EXPIRED,
+  [DepositStatus.CAPTURED]: DepositActionType.CAPTURED,
+  [DepositStatus.RELEASED]: DepositActionType.RELEASED,
+  [DepositStatus.REFUNDED]: DepositActionType.REFUNDED,
+};
 
 // Bookings for which a captured rental payment is expected.
 const PAYABLE_BOOKING_STATUSES: BookingStatus[] = [
@@ -39,7 +54,10 @@ export class StripeSyncService {
   ) {}
 
   async syncPaymentIntent(paymentIntentId: string): Promise<void> {
-    const intent = await this.stripe.paymentIntents.retrieve(paymentIntentId);
+    // latest_charge carries the authorization expiry (capture_before)
+    const intent = await this.stripe.paymentIntents.retrieve(paymentIntentId, {
+      expand: ['latest_charge'],
+    });
     if (intent.metadata?.kind === 'deposit') {
       await this.syncDepositIntent(intent);
     } else {
@@ -198,26 +216,90 @@ export class StripeSyncService {
       );
     }
 
-    // Deposits only ever leave AUTHORIZED here — CAPTURED / RELEASED /
-    // REFUNDED are admin/job-driven and never clobbered by an event.
-    let target: DepositStatus | null = null;
-    if (
-      intent.status === 'succeeded' &&
-      deposit.holdStrategy === DepositHoldStrategy.CHARGE_AND_REFUND
-    ) {
-      target = DepositStatus.CHARGED;
-    } else if (
-      intent.status === 'canceled' ||
-      (intent.status === 'requires_payment_method' && intent.last_payment_error)
-    ) {
-      target = DepositStatus.EXPIRED;
-    }
-    if (!target || deposit.status !== DepositStatus.AUTHORIZED) return;
+    const target = this.depositTargetStatus(deposit, intent);
+    if (!target || target === deposit.status) return;
 
-    await this.prisma.deposit.updateMany({
-      where: { id: deposit.id, status: DepositStatus.AUTHORIZED },
-      data: { status: target },
+    // Release/capture of this deposit is in flight (DepositsService holds a
+    // short lock) — let it finish, then re-evaluate.
+    if (deposit.lockedUntil && deposit.lockedUntil > new Date()) {
+      throw new Error(`Deposit ${deposit.id} is locked, retrying`);
+    }
+
+    const charge =
+      typeof intent.latest_charge === 'object' ? intent.latest_charge : null;
+    const captureBefore = charge?.payment_method_details?.card?.capture_before;
+
+    await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.deposit.updateMany({
+        where: { id: deposit.id, status: deposit.status },
+        data: {
+          status: target,
+          ...(target === DepositStatus.AUTHORIZED && captureBefore
+            ? { authorizationExpiresAt: new Date(captureBefore * 1000) }
+            : {}),
+        },
+      });
+      if (updated.count !== 1) {
+        throw new Error(`Deposit ${deposit.id} changed concurrently, retrying`);
+      }
+      if (target === DepositStatus.CHARGED) {
+        await this.ledgerRepo.recordDepositHeld(
+          deposit.id,
+          deposit.amount,
+          intent.currency,
+          tx,
+        );
+      }
+      await tx.depositAction.create({
+        data: {
+          depositId: deposit.id,
+          type: DEPOSIT_ACTION_FOR[target],
+          amount: deposit.amount,
+          stripeObjectId: intent.id,
+        },
+      });
     });
+
+    if (target === DepositStatus.EXPIRED) {
+      this.logger.error(
+        `ALERT: deposit ${deposit.id} authorization ended before it was released (booking ${deposit.bookingId})`,
+      );
+    }
+  }
+
+  // Forward-only mapping of the PaymentIntent state onto the deposit.
+  // RELEASED / REFUNDED / CAPTURED are set by DepositsService itself and
+  // never overwritten from here.
+  private depositTargetStatus(
+    deposit: Deposit,
+    intent: Stripe.PaymentIntent,
+  ): DepositStatus | null {
+    const awaitingConfirmation =
+      deposit.status === DepositStatus.PENDING ||
+      deposit.status === DepositStatus.FAILED;
+
+    switch (intent.status) {
+      case 'requires_capture':
+        return awaitingConfirmation ? DepositStatus.AUTHORIZED : null;
+      case 'succeeded':
+        return awaitingConfirmation &&
+          deposit.holdStrategy === DepositHoldStrategy.CHARGE_AND_REFUND
+          ? DepositStatus.CHARGED
+          : null;
+      case 'requires_payment_method':
+        return deposit.status === DepositStatus.PENDING &&
+          intent.last_payment_error
+          ? DepositStatus.FAILED
+          : null;
+      case 'canceled':
+        if (awaitingConfirmation) return DepositStatus.CANCELED;
+        // A hold that disappears without us releasing it = it lapsed
+        return deposit.status === DepositStatus.AUTHORIZED
+          ? DepositStatus.EXPIRED
+          : null;
+      default:
+        return null;
+    }
   }
 
   async syncRefund(stripeRefundId: string): Promise<void> {
@@ -227,6 +309,19 @@ export class StripeSyncService {
       include: { payment: { select: { currency: true } } },
     });
     if (!local) {
+      const paymentIntentId =
+        typeof refund.payment_intent === 'string'
+          ? refund.payment_intent
+          : refund.payment_intent?.id;
+      const deposit = paymentIntentId
+        ? await this.prisma.deposit.findUnique({
+            where: { stripePaymentIntentId: paymentIntentId },
+          })
+        : null;
+      if (deposit) {
+        await this.syncDepositRefund(refund, deposit);
+        return;
+      }
       // Either our own refund whose row is written right after the Stripe
       // call (retry fixes it), or a refund made outside the app (e.g. in
       // the Dashboard) — that ends in DEAD_LETTER for an admin to review.
@@ -258,6 +353,47 @@ export class StripeSyncService {
         `ALERT: refund ${stripeRefundId} ${status} (${refund.failure_reason ?? 'no reason'}) — renter was not refunded`,
       );
     }
+  }
+
+  // Deposit refunds aren't Refund rows (those belong to the rental
+  // Payment). A failed deposit refund puts the deposit back to CHARGED and
+  // re-schedules the release, so the renter still gets the money back.
+  private async syncDepositRefund(refund: Stripe.Refund, deposit: Deposit) {
+    const status = refund.status ?? 'pending';
+    if (!REFUND_NOT_SENT.has(status)) return;
+    if (deposit.status !== DepositStatus.REFUNDED) {
+      this.logger.error(
+        `ALERT: partial deposit refund ${refund.id} ${status} for deposit ${deposit.id} (${deposit.status}) — renter not refunded`,
+      );
+      return;
+    }
+    await this.prisma.$transaction(async (tx) => {
+      const reverted = await tx.deposit.updateMany({
+        where: { id: deposit.id, status: DepositStatus.REFUNDED },
+        data: {
+          status: DepositStatus.CHARGED,
+          releaseDueAt: new Date(),
+          releasedAt: null,
+          lastError: `Refund ${refund.id} ${status}: ${refund.failure_reason ?? 'unknown'}`,
+        },
+      });
+      if (reverted.count !== 1) return;
+      await this.ledgerRepo.recordDepositHeld(
+        deposit.id,
+        deposit.amount,
+        refund.currency,
+        tx,
+      );
+      await tx.depositAction.create({
+        data: {
+          depositId: deposit.id,
+          type: DepositActionType.RELEASE_FAILED,
+          amount: deposit.amount,
+          reason: `refund ${status}`,
+          stripeObjectId: refund.id,
+        },
+      });
+    });
   }
 
   async syncDispute(disputeId: string): Promise<void> {
