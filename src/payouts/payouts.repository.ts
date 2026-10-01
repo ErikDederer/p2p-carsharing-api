@@ -1,24 +1,60 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma, PaymentStatus, TransferStatus } from '@prisma/client';
+import {
+  Prisma,
+  PaymentStatus,
+  TransferKind,
+  TransferStatus,
+} from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
 
 export const ALREADY_CLAIMED = Symbol('ALREADY_CLAIMED');
+
+const transferInclude = {
+  booking: { include: { car: true, payment: true } },
+} satisfies Prisma.TransferRecordInclude;
+
+export type TransferWithBooking = Prisma.TransferRecordGetPayload<{
+  include: typeof transferInclude;
+}>;
 
 @Injectable()
 export class PayoutsRepository {
   constructor(private readonly prisma: PrismaService) {}
 
-  // Payments that are paid, past their dispute window, and still need a
-  // payout — including their (possibly absent) TransferRecord so the job
-  // can decide whether this is a fresh payout or a retry.
+  // New payouts only: paid, past the dispute window, no TransferRecord yet.
+  // Retries are selected separately (findDueTransfers), so rows waiting on
+  // backoff or in DEAD_LETTER can never fill this batch and block others.
   findDuePayments(now: Date, limit = 100) {
     return this.prisma.payment.findMany({
-      where: { status: PaymentStatus.HELD, disputeWindowEndsAt: { lte: now } },
+      where: {
+        status: PaymentStatus.HELD,
+        disputeWindowEndsAt: { lte: now },
+        booking: { transferRecord: { is: null } },
+      },
       include: {
         booking: { include: { transferRecord: true, car: true } },
       },
       take: limit,
       orderBy: { disputeWindowEndsAt: 'asc' },
+    });
+  }
+
+  // Transfers to (re)try: PENDING/FAILED whose time has come, plus
+  // PROCESSING rows whose worker evidently died (older than the lease).
+  findDueTransfers(now: Date, staleBefore: Date, limit = 100) {
+    return this.prisma.transferRecord.findMany({
+      where: {
+        OR: [
+          {
+            status: { in: [TransferStatus.PENDING, TransferStatus.FAILED] },
+            OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }],
+          },
+          { status: TransferStatus.PROCESSING, updatedAt: { lt: staleBefore } },
+        ],
+      },
+      include: transferInclude,
+      orderBy: [{ nextAttemptAt: { sort: 'asc', nulls: 'first' } }],
+      take: limit,
     });
   }
 
@@ -35,9 +71,11 @@ export class PayoutsRepository {
       return await this.prisma.transferRecord.create({
         data: {
           ...data,
+          kind: TransferKind.RENTAL_PAYOUT,
           status: TransferStatus.PROCESSING,
           attempts: 1,
         },
+        include: transferInclude,
       });
     } catch (err) {
       if (
@@ -50,39 +88,72 @@ export class PayoutsRepository {
     }
   }
 
-  // Atomic re-claim of a previously FAILED row: the conditional WHERE
-  // (status: FAILED) means only one concurrent run can flip it to
-  // PROCESSING — `count === 0` tells the caller someone else got there
-  // first (or it's no longer FAILED for some other reason).
-  async claimRetry(id: string) {
+  // Atomic re-claim with the same conditions findDueTransfers used — only
+  // one concurrent run can flip the row to PROCESSING.
+  async claimRetry(id: string, now: Date, staleBefore: Date) {
     const result = await this.prisma.transferRecord.updateMany({
-      where: { id, status: TransferStatus.FAILED },
+      where: {
+        id,
+        OR: [
+          {
+            status: { in: [TransferStatus.PENDING, TransferStatus.FAILED] },
+            OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }],
+          },
+          { status: TransferStatus.PROCESSING, updatedAt: { lt: staleBefore } },
+        ],
+      },
       data: { status: TransferStatus.PROCESSING, attempts: { increment: 1 } },
     });
     return result.count === 1;
   }
 
-  markSucceeded(id: string, stripeTransferId: string) {
+  markFailed(
+    id: string,
+    attempts: number,
+    maxRetries: number,
+    error: string,
+    nextAttemptAt: Date,
+  ) {
+    const dead = attempts >= maxRetries;
     return this.prisma.transferRecord.update({
       where: { id },
       data: {
-        status: TransferStatus.SUCCEEDED,
-        stripeTransferId,
-        executedAt: new Date(),
+        status: dead ? TransferStatus.DEAD_LETTER : TransferStatus.FAILED,
+        lastError: error.slice(0, 2000),
+        nextAttemptAt: dead ? null : nextAttemptAt,
       },
     });
   }
 
-  markFailed(id: string, attempts: number, maxRetries: number, error: string) {
-    return this.prisma.transferRecord.update({
-      where: { id },
-      data: {
-        status:
-          attempts >= maxRetries
-            ? TransferStatus.DEAD_LETTER
-            : TransferStatus.FAILED,
-        lastError: error,
+  // Admin recovery: retry a dead/failed transfer now with a fresh budget.
+  async requeue(bookingId: string) {
+    const result = await this.prisma.transferRecord.updateMany({
+      where: {
+        bookingId,
+        status: { in: [TransferStatus.FAILED, TransferStatus.DEAD_LETTER] },
       },
+      data: {
+        status: TransferStatus.FAILED,
+        attempts: 0,
+        nextAttemptAt: new Date(),
+      },
+    });
+    return result.count === 1;
+  }
+
+  findProblems(limit: number, staleBefore: Date) {
+    return this.prisma.transferRecord.findMany({
+      where: {
+        OR: [
+          {
+            status: { in: [TransferStatus.FAILED, TransferStatus.DEAD_LETTER] },
+          },
+          { status: TransferStatus.PROCESSING, updatedAt: { lt: staleBefore } },
+        ],
+      },
+      include: transferInclude,
+      orderBy: { updatedAt: 'desc' },
+      take: limit,
     });
   }
 
