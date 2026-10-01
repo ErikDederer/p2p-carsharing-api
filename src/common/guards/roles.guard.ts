@@ -1,6 +1,7 @@
 import { CanActivate, ExecutionContext, Injectable } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
-import { type User, UserRole } from '@prisma/client';
+import { UserRole } from '@prisma/client';
+import type { AuthUser } from 'src/auth/auth.types';
 import { ROLES_KEY } from '../decorator/roles.decorator';
 
 // Runs after the global JwtAuthGuard, which already populated request.user.
@@ -15,7 +16,7 @@ export class RolesGuard implements CanActivate {
     );
     if (!requiredRoles || requiredRoles.length === 0) return true;
 
-    const { user } = context.switchToHttp().getRequest<{ user: User }>();
+    const { user } = context.switchToHttp().getRequest<{ user: AuthUser }>();
     return !!user && requiredRoles.includes(user.role);
   }
 }

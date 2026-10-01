@@ -17,7 +17,7 @@ import { AuthService } from './auth.service';
 import { LoginDto, RefreshTokenDto, RegisterDto } from './dto/auth.dto';
 import { Public } from '../common/decorator/public.decorator';
 import { CurrentUser } from '../common/decorator/current-user.decorator';
-import type { User } from '@prisma/client';
+import type { AuthUser } from './auth.types';
 import { Throttle } from '@nestjs/throttler';
 
 @ApiTags('Auth')
@@ -53,6 +53,7 @@ export class AuthController {
 
   @Public()
   @UseGuards(AuthGuard('jwt-refresh'))
+  @Throttle({ auth: { limit: 10, ttl: 60000 } })
   @Post('/refresh')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Refresh access token' })
@@ -70,7 +71,7 @@ export class AuthController {
   @ApiOperation({ summary: 'Logout and revoke refresh token' })
   @ApiResponse({ status: 200, description: 'Logged out successfully' })
   @ApiResponse({ status: 401, description: 'Unauthorized' })
-  logout(@CurrentUser() currentUser: User, @Body() dto: RefreshTokenDto) {
+  logout(@CurrentUser() currentUser: AuthUser, @Body() dto: RefreshTokenDto) {
     return this.authService.logout(currentUser.id, dto.refreshToken);
   }
 }

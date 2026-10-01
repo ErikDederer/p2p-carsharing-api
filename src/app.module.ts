@@ -36,7 +36,7 @@ import { DepositsModule } from './deposits/deposits.module';
           `${req.method} ${req.url} ${res.statusCode} +${responseTime}ms`,
         customErrorMessage: (req, res, err) =>
           `${req.method} ${req.url} ${res.statusCode} — ${err.message}`,
-        redact: ['req.headers.authorization'],
+        redact: ['req.headers.authorization', 'req.headers.cookie'],
         transport:
           process.env.NODE_ENV !== 'production'
             ? {

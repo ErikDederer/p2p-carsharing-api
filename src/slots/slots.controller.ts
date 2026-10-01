@@ -22,7 +22,7 @@ import {
   ApiBearerAuth,
 } from '@nestjs/swagger';
 import { CurrentUser } from 'src/common/decorator/current-user.decorator';
-import { type User } from '@prisma/client';
+import type { AuthUser } from 'src/auth/auth.types';
 import { JwtAuthGuard } from 'src/common/guards/jwt.guard';
 @ApiTags('Slots')
 @ApiBearerAuth()
@@ -38,7 +38,7 @@ export class SlotsController {
   @ApiResponse({ status: 404, description: 'Car not found.' })
   getSlots(
     @Param('carId', ParseUUIDPipe) carId: string,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.slotsService.getSlots(carId, user.id);
   }
@@ -59,7 +59,7 @@ export class SlotsController {
   async create(
     @Param('carId', ParseUUIDPipe) carId: string,
     @Body() createSlotDto: CreateSlotDto,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.slotsService.create(carId, user.id, createSlotDto);
   }
@@ -79,7 +79,7 @@ export class SlotsController {
   deleteSlot(
     @Param('carId', ParseUUIDPipe) carId: string,
     @Param('slotId', ParseUUIDPipe) slotId: string,
-    @CurrentUser() user: User,
+    @CurrentUser() user: AuthUser,
   ) {
     return this.slotsService.deleteSlot(carId, slotId, user.id);
   }
