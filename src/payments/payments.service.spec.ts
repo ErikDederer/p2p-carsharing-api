@@ -26,7 +26,10 @@ describe('PaymentsService', () => {
   const booking = {
     id: 'booking1',
     renterId: 'renter1',
-    totalPrice: 150, // Decimal in the DB, plain number is fine for the mock
+    totalPrice: 150, // legacy Decimal column, no longer read by checkout
+    totalPriceCents: 15000,
+    currency: 'eur',
+    paymentDueAt: null,
     bookingStatus: BookingStatus.CONFIRMED,
   };
 

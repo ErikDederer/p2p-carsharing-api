@@ -49,7 +49,7 @@ export class CarRepository {
         where: {
           carId,
           bookingStatus: {
-            in: ['PENDING', 'CONFIRMED'],
+            in: ['PENDING', 'CONFIRMED', 'IN_PROGRESS'],
           },
         },
         select: {

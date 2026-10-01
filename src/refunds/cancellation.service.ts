@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
+  BookingActor,
   BookingStatus,
   CancellationPolicy,
   PaymentStatus,
@@ -100,21 +101,40 @@ export class CancellationService {
   // policy. Any forfeited (non-refunded) amount is split between owner and
   // platform (CANCELLATION_FEE_OWNER_SHARE_BPS) — separate from the normal
   // 75/25 rental split, since the car was never actually handed over.
+  //
+  // `terms.cancellationPolicy` is the policy snapshotted on the booking, and
+  // `initiator` who cancelled — both are recorded on the booking.
   async cancelWithRefund(
     bookingId: string,
-    car: { ownerId: string; cancellationPolicy: CancellationPolicy },
+    terms: { ownerId: string; cancellationPolicy: CancellationPolicy },
     startAt: Date,
+    initiator: BookingActor,
   ) {
+    const car = terms;
+    const cancelledAt = new Date();
     const payment = await this.prisma.payment.findUnique({
       where: { bookingId },
     });
 
     // Nothing was ever captured (or it already settled some other way) —
-    // just cancel, there's no money to move.
+    // just cancel, there's no money to move. Conditional on the booking
+    // still being cancellable, so a concurrent confirm/handover wins cleanly.
     if (!payment || payment.status !== PaymentStatus.HELD) {
-      return this.prisma.booking.update({
+      await this.prisma.booking.updateMany({
+        where: {
+          id: bookingId,
+          bookingStatus: {
+            in: [BookingStatus.PENDING, BookingStatus.CONFIRMED],
+          },
+        },
+        data: {
+          bookingStatus: BookingStatus.CANCELLED,
+          cancelledAt,
+          cancelledBy: initiator,
+        },
+      });
+      return this.prisma.booking.findUniqueOrThrow({
         where: { id: bookingId },
-        data: { bookingStatus: BookingStatus.CANCELLED },
       });
     }
 
@@ -171,7 +191,11 @@ export class CancellationService {
     return this.prisma.$transaction(async (tx) => {
       const booking = await tx.booking.update({
         where: { id: bookingId },
-        data: { bookingStatus: BookingStatus.CANCELLED },
+        data: {
+          bookingStatus: BookingStatus.CANCELLED,
+          cancelledAt,
+          cancelledBy: initiator,
+        },
       });
 
       await tx.payment.update({

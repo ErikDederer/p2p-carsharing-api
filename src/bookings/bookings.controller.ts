@@ -116,8 +116,34 @@ export class BookingsController {
     return this.bookingsService.cancelBooking(id, userId);
   }
 
+  @Patch('/:id/pickup')
+  @ApiOperation({
+    summary: 'Hand the car over to the renter (owner only)',
+    description:
+      'CONFIRMED -> IN_PROGRESS. Requires the rental to be paid and, if the booking has a deposit, the deposit to be secured. Allowed from HANDOVER_EARLY_MINUTES before startAt. Repeating the call is a no-op.',
+  })
+  @ApiResponse({ status: 200, description: 'Booking is IN_PROGRESS' })
+  @ApiResponse({
+    status: 400,
+    description:
+      'BOOKING_INVALID_STATE | BOOKING_NOT_STARTED | BOOKING_NOT_PAID | BOOKING_DEPOSIT_MISSING',
+  })
+  @ApiResponse({ status: 403, description: 'Forbidden — not your car' })
+  @ApiResponse({ status: 404, description: 'Booking not found' })
+  pickUpBooking(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: any,
+  ) {
+    const userId = user.id || user.sub;
+    return this.bookingsService.pickUpBooking(id, userId);
+  }
+
   @Patch('/:id/complete')
-  @ApiOperation({ summary: 'Complete a booking' })
+  @ApiOperation({
+    summary: 'Car returned — complete the booking (owner only)',
+    description:
+      'IN_PROGRESS (or CONFIRMED after startAt) -> COMPLETED; starts the payout hold window. Repeating the call is a no-op.',
+  })
   @ApiResponse({ status: 200, description: 'Booking completed' })
   @ApiResponse({ status: 400, description: 'Invalid UUID' })
   @ApiResponse({ status: 403, description: 'Forbidden' })

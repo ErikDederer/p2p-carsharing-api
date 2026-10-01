@@ -30,7 +30,7 @@ describe('DepositsService', () => {
     id: 'booking1',
     renterId: 'renter1',
     endAt: new Date('2026-09-02T00:00:00.000Z'), // short rental -> AUTH_HOLD even under the standard (non-extended) cap
-    car: { deposit: 200 },
+    depositAmountCents: 20000,
   };
 
   beforeEach(async () => {
@@ -78,7 +78,7 @@ describe('DepositsService', () => {
     it('returns null when the car has no deposit', async () => {
       prisma.booking.findUnique.mockResolvedValue({
         ...booking,
-        car: { deposit: 0 },
+        depositAmountCents: 0,
       });
 
       const result = await service.ensureDeposit('booking1', 'renter1');

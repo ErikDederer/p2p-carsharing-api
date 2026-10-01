@@ -78,23 +78,47 @@ model Slot {
   @@map("slots")
 }
 
+// Terms (price, deposit, currency, cancellation policy) are snapshotted
+// at request time — editing the car listing later never changes what was
+// agreed. Amounts are integer minor units (cents); the Decimal totalPrice /
+// depositAmount columns are kept only for API backward compatibility.
+//
+// Double booking is prevented in the database: an exclusion constraint
+// (bookings_no_overlap, see migration 20261001120100) rejects two
+// CONFIRMED / IN_PROGRESS bookings of the same car whose [startAt, endAt)
+// ranges overlap. Back-to-back bookings (one ends exactly when the next
+// starts) are allowed.
 model Booking {
-  id             String          @id @default(uuid(7))
-  carId          String          @map("car_id")
-  renterId       String          @map("renter_id")
-  startAt        DateTime        @map("start_at")
-  endAt          DateTime        @map("end_at")
-  totalPrice     Decimal         @map("total_price")
-  depositAmount  Decimal         @map("deposit_amount")
-  bookingStatus  BookingStatus   @default(PENDING) @map("booking_status")
-  createdAt      DateTime        @default(now()) @map("created_at")
-  updatedAt      DateTime        @updatedAt @map("updated_at")
-  car            Car             @relation(fields: [carId], references: [id])
-  renter         User            @relation("RenterBookings", fields: [renterId], references: [id])
-  payment        Payment?
-  deposit        Deposit?
-  transferRecord TransferRecord?
+  id                 String             @id @default(uuid(7))
+  carId              String             @map("car_id")
+  renterId           String             @map("renter_id")
+  startAt            DateTime           @map("start_at")
+  endAt              DateTime           @map("end_at")
+  totalPrice         Decimal            @map("total_price")
+  depositAmount      Decimal            @map("deposit_amount")
+  currency           String             @default("eur")
+  pricePerDayCents   Int                @map("price_per_day_cents")
+  totalPriceCents    Int                @map("total_price_cents")
+  depositAmountCents Int                @map("deposit_amount_cents")
+  cancellationPolicy CancellationPolicy @map("cancellation_policy")
+  bookingStatus      BookingStatus      @default(PENDING) @map("booking_status")
+  confirmedAt        DateTime?          @map("confirmed_at")
+  paymentDueAt       DateTime?          @map("payment_due_at")
+  pickedUpAt         DateTime?          @map("picked_up_at")
+  returnedAt         DateTime?          @map("returned_at")
+  cancelledAt        DateTime?          @map("cancelled_at")
+  cancelledBy        BookingActor?      @map("cancelled_by")
+  cancellationReason String?            @map("cancellation_reason")
+  createdAt          DateTime           @default(now()) @map("created_at")
+  updatedAt          DateTime           @updatedAt @map("updated_at")
+  car                Car                @relation(fields: [carId], references: [id])
+  renter             User               @relation("RenterBookings", fields: [renterId], references: [id])
+  payment            Payment?
+  deposit            Deposit?
+  transferRecord     TransferRecord?
 
+  @@index([carId, bookingStatus])
+  @@index([bookingStatus, paymentDueAt])
   @@map("bookings")
 }
 
@@ -133,11 +157,26 @@ enum PeriodType {
   blocked
 }
 
+// PENDING     — renter requested, owner hasn't answered; does NOT hold dates
+// CONFIRMED   — owner accepted; holds dates until paymentDueAt
+// IN_PROGRESS — car handed over to the renter
+// COMPLETED   — car returned
+// CANCELLED   — cancelled by renter / owner / admin (see cancelledBy)
+// EXPIRED     — request not answered before start, or not paid in time
 enum BookingStatus {
   PENDING
   CONFIRMED
   CANCELLED
   COMPLETED
+  IN_PROGRESS
+  EXPIRED
+}
+
+enum BookingActor {
+  RENTER
+  OWNER
+  ADMIN
+  SYSTEM
 }
 
 enum UserRole {

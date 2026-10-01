@@ -50,12 +50,14 @@ export function buildCarSearchWhere(
         },
       },
 
-      // 3. Active Bookings Check: The car MUST NOT HAVE any 'CONFIRMED' bookings
-      // overlapping with the requested date range.
+      // 3. Active Bookings Check: The car MUST NOT HAVE any booking that holds
+      // the car (CONFIRMED / IN_PROGRESS) overlapping the requested range.
       {
         bookings: {
           none: {
-            bookingStatus: BookingStatus.CONFIRMED, // matches UPPERCASE enum from Prisma
+            bookingStatus: {
+              in: [BookingStatus.CONFIRMED, BookingStatus.IN_PROGRESS],
+            },
             startAt: { lt: searchEnd },
             endAt: { gt: searchStart },
           },

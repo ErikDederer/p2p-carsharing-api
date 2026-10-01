@@ -85,14 +85,15 @@ export class DepositsService {
   async ensureDeposit(bookingId: string, renterId: string) {
     const booking = await this.prisma.booking.findUnique({
       where: { id: bookingId },
-      include: { car: true },
     });
     if (!booking) throw new NotFoundException('Booking not found');
     if (booking.renterId !== renterId) {
       throw new ForbiddenException('This is not your booking');
     }
 
-    const depositAmount = Math.round(Number(booking.car.deposit) * 100);
+    // Snapshotted on the booking at request time — editing the listing's
+    // deposit afterwards must not change what the renter agreed to.
+    const depositAmount = booking.depositAmountCents;
     if (depositAmount <= 0) return null;
 
     const existing = await this.repo.findByBookingId(bookingId);

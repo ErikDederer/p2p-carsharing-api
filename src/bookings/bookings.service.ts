@@ -5,11 +5,52 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { BookingStatus, PaymentStatus, PeriodType } from '@prisma/client';
+import {
+  BookingActor,
+  BookingStatus,
+  CarStatus,
+  DepositStatus,
+  PaymentStatus,
+  PeriodType,
+} from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
 import { CreateBookingDto } from './dto/create-bookings.dto';
 import { CancellationService } from 'src/refunds/cancellation.service';
 import { ERROR_CODES } from 'src/common/errors/error-codes';
+import { isExclusionViolation } from 'src/common/prisma/prisma-errors';
+import { calculateBookingTerms, centsToDecimal } from './booking-terms';
+
+// States in which a booking occupies the car's calendar. Must match the
+// WHERE clause of the bookings_no_overlap exclusion constraint.
+export const DATE_HOLDING_STATUSES: BookingStatus[] = [
+  BookingStatus.CONFIRMED,
+  BookingStatus.IN_PROGRESS,
+];
+
+const OVERLAP_CONSTRAINT = 'bookings_no_overlap';
+
+// States from which the renter or the owner may still cancel. Once the car
+// has been handed over, a cancellation is an admin/dispute matter.
+const CANCELLABLE_STATUSES: BookingStatus[] = [
+  BookingStatus.PENDING,
+  BookingStatus.CONFIRMED,
+];
+
+const HOUR_MS = 60 * 60 * 1000;
+
+function invalidState(message: string) {
+  return new BadRequestException({
+    code: ERROR_CODES.BOOKING_INVALID_STATE,
+    message,
+  });
+}
+
+function datesUnavailable(message: string) {
+  return new BadRequestException({
+    code: ERROR_CODES.BOOKING_DATES_UNAVAILABLE,
+    message,
+  });
+}
 
 @Injectable()
 export class BookingsService {
@@ -18,6 +59,62 @@ export class BookingsService {
     private readonly config: ConfigService,
     private readonly cancellationService: CancellationService,
   ) {}
+
+  private getPaymentDueHours(): number {
+    return Number(this.config.get<string>('BOOKING_PAYMENT_DUE_HOURS', '24'));
+  }
+
+  private getHandoverEarlyMinutes(): number {
+    return Number(this.config.get<string>('HANDOVER_EARLY_MINUTES', '0'));
+  }
+
+  private getPayoutHoldHours(): number {
+    return Number(this.config.get<string>('PAYOUT_HOLD_HOURS', '48'));
+  }
+
+  private async findOwnedBooking(bookingId: string, ownerId: string) {
+    const booking = await this.prisma.booking.findUnique({
+      where: { id: bookingId },
+      include: { car: true },
+    });
+    if (!booking) throw new NotFoundException('Booking not found');
+    if (booking.car.ownerId !== ownerId) {
+      throw new ForbiddenException('You are not the owner of this car');
+    }
+    return booking;
+  }
+
+  private async assertOwnerCanReceivePayouts(ownerId: string) {
+    // Payouts can only ever reach the owner once their Stripe Express
+    // account has an active `transfers` capability — block the booking
+    // itself rather than accepting money we won't be able to pay out later.
+    const ownerStripeAccount = await this.prisma.stripeAccount.findUnique({
+      where: { userId: ownerId },
+    });
+    if (!ownerStripeAccount?.transfersActive) {
+      throw new BadRequestException({
+        code: ERROR_CODES.CONNECT_ONBOARDING_INCOMPLETE,
+        message:
+          'This car cannot be booked yet: the owner has not completed payout onboarding.',
+      });
+    }
+  }
+
+  private async assertNoBlockedSlot(carId: string, startAt: Date, endAt: Date) {
+    const blockedSlot = await this.prisma.slot.findFirst({
+      where: {
+        carId,
+        periodType: PeriodType.blocked,
+        dateFrom: { lt: endAt },
+        dateTo: { gt: startAt },
+      },
+    });
+    if (blockedSlot) {
+      throw datesUnavailable(
+        'The car is blocked for maintenance or other reasons during these dates.',
+      );
+    }
+  }
 
   // 1. Create a new booking request
   // Changed arguments order to match controller call: (userId, createBookingDto)
@@ -28,6 +125,9 @@ export class BookingsService {
 
     if (bookingStart >= bookingEnd) {
       throw new BadRequestException('End date must be after start date');
+    }
+    if (bookingStart.getTime() <= Date.now()) {
+      throw new BadRequestException('Start date must be in the future');
     }
 
     const renter = await this.prisma.user.findUnique({
@@ -40,9 +140,10 @@ export class BookingsService {
       );
     }
 
-    // Find the target vehicle
-    const car = await this.prisma.car.findUnique({
-      where: { id: carId },
+    // Find the target vehicle — a deleted listing is treated as missing
+    const car = await this.prisma.car.findFirst({
+      where: { id: carId, deletedAt: null },
+      include: { owner: { select: { isBlocked: true, deletedAt: true } } },
     });
 
     if (!car) {
@@ -54,19 +155,18 @@ export class BookingsService {
       throw new BadRequestException('You cannot book your own car');
     }
 
-    // Payouts can only ever reach the owner once their Stripe Express
-    // account has an active `transfers` capability — block the booking
-    // itself rather than accepting money we won't be able to pay out later.
-    const ownerStripeAccount = await this.prisma.stripeAccount.findUnique({
-      where: { userId: car.ownerId },
-    });
-    if (!ownerStripeAccount?.transfersActive) {
+    if (
+      car.carStatus === CarStatus.inactive ||
+      car.owner.isBlocked ||
+      car.owner.deletedAt
+    ) {
       throw new BadRequestException({
-        code: ERROR_CODES.CONNECT_ONBOARDING_INCOMPLETE,
-        message:
-          'This car cannot be booked yet: the owner has not completed payout onboarding.',
+        code: ERROR_CODES.CAR_UNAVAILABLE,
+        message: 'This car is currently not available for booking.',
       });
     }
+
+    await this.assertOwnerCanReceivePayouts(car.ownerId);
 
     // Check if the requested interval fully fits into an available time slot
     const availableSlot = await this.prisma.slot.findFirst({
@@ -79,60 +179,61 @@ export class BookingsService {
     });
 
     if (!availableSlot) {
-      throw new BadRequestException(
+      throw datesUnavailable(
         "The selected dates are outside of the car's availability window.",
       );
     }
 
-    // Check if the requested interval overlaps with any blocked (maintenance) slots
-    const blockedSlot = await this.prisma.slot.findFirst({
-      where: {
-        carId,
-        periodType: PeriodType.blocked,
-        dateFrom: { lt: bookingEnd },
-        dateTo: { gt: bookingStart },
-      },
-    });
+    await this.assertNoBlockedSlot(carId, bookingStart, bookingEnd);
 
-    if (blockedSlot) {
-      throw new BadRequestException(
-        'The car is blocked for maintenance or other reasons during these dates.',
-      );
-    }
-
-    // Check for calendar conflicts with other already CONFIRMED bookings
+    // Early, friendly check only — the authoritative guard is the
+    // bookings_no_overlap constraint enforced at confirmation time.
     const overlappingBooking = await this.prisma.booking.findFirst({
       where: {
         carId,
-        bookingStatus: BookingStatus.CONFIRMED,
+        bookingStatus: { in: DATE_HOLDING_STATUSES },
         startAt: { lt: bookingEnd },
         endAt: { gt: bookingStart },
       },
     });
 
     if (overlappingBooking) {
-      throw new BadRequestException(
-        'The car is already booked for these dates.',
+      throw datesUnavailable('The car is already booked for these dates.');
+    }
+
+    // A double-clicked "Book" must not create two requests.
+    const duplicateRequest = await this.prisma.booking.findFirst({
+      where: {
+        carId,
+        renterId,
+        bookingStatus: BookingStatus.PENDING,
+        startAt: { lt: bookingEnd },
+        endAt: { gt: bookingStart },
+      },
+    });
+    if (duplicateRequest) {
+      throw invalidState(
+        'You already have a pending request for this car on these dates.',
       );
     }
 
-    // Calculate total price based on rental days count
-    const diffTime = Math.abs(bookingEnd.getTime() - bookingStart.getTime());
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+    // Snapshot of the agreed terms — later edits of the listing (price,
+    // deposit, cancellation policy) never change this booking.
+    const terms = calculateBookingTerms(car, bookingStart, bookingEnd);
 
-    const pricePerDay = Number(car.pricePerDay);
-    const totalPrice = pricePerDay * diffDays;
-    const depositAmount = car.deposit;
-
-    // Save the new booking with default PENDING status
     return this.prisma.booking.create({
       data: {
         carId,
         renterId,
         startAt: bookingStart,
         endAt: bookingEnd,
-        totalPrice,
-        depositAmount,
+        currency: 'eur',
+        pricePerDayCents: terms.pricePerDayCents,
+        totalPriceCents: terms.totalPriceCents,
+        depositAmountCents: terms.depositAmountCents,
+        totalPrice: centsToDecimal(terms.totalPriceCents),
+        depositAmount: centsToDecimal(terms.depositAmountCents),
+        cancellationPolicy: car.cancellationPolicy,
         bookingStatus: BookingStatus.PENDING,
       },
     });
@@ -165,10 +266,10 @@ export class BookingsService {
       ...booking,
       car: {
         ...booking.car,
-        owner:
-          booking.bookingStatus === BookingStatus.CONFIRMED
-            ? booking.car.owner
-            : null,
+        // Owner contact details only once the booking actually holds the car
+        owner: DATE_HOLDING_STATUSES.includes(booking.bookingStatus)
+          ? booking.car.owner
+          : null,
       },
     }));
   }
@@ -296,46 +397,81 @@ export class BookingsService {
     });
   }
 
-  // 4. Confirm a pending booking request (Car owner action)
+  // 4. Confirm a pending booking request (Car owner action).
+  // Repeating the call on an already confirmed booking returns it unchanged.
   async confirmBooking(bookingId: string, ownerId: string) {
-    const booking = await this.prisma.booking.findUnique({
-      where: { id: bookingId },
-      include: { car: true },
-    });
+    const booking = await this.findOwnedBooking(bookingId, ownerId);
 
-    if (!booking) throw new NotFoundException('Booking not found');
-
-    if (booking.car.ownerId !== ownerId) {
-      throw new ForbiddenException('You are not the owner of this car');
-    }
-
+    if (booking.bookingStatus === BookingStatus.CONFIRMED) return booking;
     if (booking.bookingStatus !== BookingStatus.PENDING) {
-      throw new BadRequestException(
+      throw invalidState(
         `Cannot confirm booking with status ${booking.bookingStatus}`,
       );
     }
 
-    // Re-verify overlaps right before confirmation to prevent race conditions
-    const overlapping = await this.prisma.booking.findFirst({
-      where: {
-        carId: booking.carId,
-        bookingStatus: BookingStatus.CONFIRMED,
-        id: { not: bookingId },
-        startAt: { lt: booking.endAt },
-        endAt: { gt: booking.startAt },
-      },
-    });
-
-    if (overlapping) {
-      throw new BadRequestException(
-        'Cannot confirm. Another booking was already approved for these dates.',
-      );
+    const now = new Date();
+    if (booking.startAt <= now) {
+      throw invalidState('The requested start time has already passed');
     }
 
-    return this.prisma.booking.update({
+    // Re-check everything that may have changed since the request was made
+    if (booking.car.deletedAt || booking.car.carStatus === CarStatus.inactive) {
+      throw new BadRequestException({
+        code: ERROR_CODES.CAR_UNAVAILABLE,
+        message: 'This car is no longer available for booking.',
+      });
+    }
+    await this.assertOwnerCanReceivePayouts(ownerId);
+    await this.assertNoBlockedSlot(
+      booking.carId,
+      booking.startAt,
+      booking.endAt,
+    );
+
+    // The renter gets BOOKING_PAYMENT_DUE_HOURS to pay, but never past the
+    // start of the rental. Unpaid bookings are expired by
+    // BookingExpiryService, which frees the dates again.
+    const paymentDueAt = new Date(
+      Math.min(
+        now.getTime() + this.getPaymentDueHours() * HOUR_MS,
+        booking.startAt.getTime(),
+      ),
+    );
+
+    let claimed: { count: number };
+    try {
+      // Conditional update = atomic PENDING -> CONFIRMED transition; the
+      // exclusion constraint rejects it if another confirmed booking
+      // overlaps, even when both confirmations run at the same instant.
+      claimed = await this.prisma.booking.updateMany({
+        where: { id: bookingId, bookingStatus: BookingStatus.PENDING },
+        data: {
+          bookingStatus: BookingStatus.CONFIRMED,
+          confirmedAt: now,
+          paymentDueAt,
+        },
+      });
+    } catch (err) {
+      if (isExclusionViolation(err, OVERLAP_CONSTRAINT)) {
+        throw datesUnavailable(
+          'Cannot confirm. Another booking was already approved for these dates.',
+        );
+      }
+      throw err;
+    }
+
+    const current = await this.prisma.booking.findUniqueOrThrow({
       where: { id: bookingId },
-      data: { bookingStatus: BookingStatus.CONFIRMED },
     });
+    if (
+      claimed.count === 0 &&
+      current.bookingStatus !== BookingStatus.CONFIRMED
+    ) {
+      throw invalidState(
+        `Cannot confirm booking with status ${current.bookingStatus}`,
+      );
+    }
+    return current;
   }
 
   // 5. Cancel a booking (Allowed for both the renter and the car owner)
@@ -354,39 +490,108 @@ export class BookingsService {
       throw new ForbiddenException('You cannot cancel this booking');
     }
 
-    if (
-      booking.bookingStatus === BookingStatus.COMPLETED ||
-      booking.bookingStatus === BookingStatus.CANCELLED
-    ) {
-      throw new BadRequestException(
+    if (!CANCELLABLE_STATUSES.includes(booking.bookingStatus)) {
+      throw invalidState(
         `Cannot cancel booking that is already ${booking.bookingStatus}`,
       );
     }
 
+    // The policy comes from the booking snapshot, not the current listing.
     return this.cancellationService.cancelWithRefund(
       bookingId,
-      booking.car,
+      {
+        ownerId: booking.car.ownerId,
+        cancellationPolicy: booking.cancellationPolicy,
+      },
       booking.startAt,
+      isOwner ? BookingActor.OWNER : BookingActor.RENTER,
     );
   }
 
-  // 6. Complete a rental flow (Owner marks it completed after vehicle return)
-  async completeBooking(bookingId: string, ownerId: string) {
-    const booking = await this.prisma.booking.findUnique({
-      where: { id: bookingId },
-      include: { car: true },
-    });
+  // 6. Hand the car over (Owner action). Requires the rental to be paid and
+  // — when the booking has one — the deposit to be secured.
+  async pickUpBooking(bookingId: string, ownerId: string) {
+    const booking = await this.findOwnedBooking(bookingId, ownerId);
 
-    if (!booking) throw new NotFoundException('Booking not found');
-
-    if (booking.car.ownerId !== ownerId) {
-      throw new ForbiddenException('You are not the owner of this car');
+    if (booking.bookingStatus === BookingStatus.IN_PROGRESS) return booking;
+    if (booking.bookingStatus !== BookingStatus.CONFIRMED) {
+      throw invalidState(
+        `Cannot hand over a booking with status ${booking.bookingStatus}`,
+      );
     }
 
-    if (booking.bookingStatus !== BookingStatus.CONFIRMED) {
-      throw new BadRequestException(
-        'Only confirmed bookings can be marked as completed',
+    const now = new Date();
+    const earliest =
+      booking.startAt.getTime() - this.getHandoverEarlyMinutes() * 60 * 1000;
+    if (now.getTime() < earliest) {
+      throw new BadRequestException({
+        code: ERROR_CODES.BOOKING_NOT_STARTED,
+        message: 'The rental has not started yet',
+      });
+    }
+
+    const [payment, deposit] = await Promise.all([
+      this.prisma.payment.findUnique({ where: { bookingId } }),
+      this.prisma.deposit.findUnique({ where: { bookingId } }),
+    ]);
+    if (payment?.status !== PaymentStatus.HELD) {
+      throw new BadRequestException({
+        code: ERROR_CODES.BOOKING_NOT_PAID,
+        message: 'This booking must be paid before the car is handed over',
+      });
+    }
+    if (
+      booking.depositAmountCents > 0 &&
+      deposit?.status !== DepositStatus.AUTHORIZED &&
+      deposit?.status !== DepositStatus.CHARGED
+    ) {
+      throw new BadRequestException({
+        code: ERROR_CODES.BOOKING_DEPOSIT_MISSING,
+        message: 'The deposit must be secured before the car is handed over',
+      });
+    }
+
+    const claimed = await this.prisma.booking.updateMany({
+      where: { id: bookingId, bookingStatus: BookingStatus.CONFIRMED },
+      data: { bookingStatus: BookingStatus.IN_PROGRESS, pickedUpAt: now },
+    });
+    const current = await this.prisma.booking.findUniqueOrThrow({
+      where: { id: bookingId },
+    });
+    if (
+      claimed.count === 0 &&
+      current.bookingStatus !== BookingStatus.IN_PROGRESS
+    ) {
+      throw invalidState(
+        `Cannot hand over a booking with status ${current.bookingStatus}`,
       );
+    }
+    return current;
+  }
+
+  // 7. Car returned — completes the rental (Owner action). Starts the
+  // payout hold/dispute window. Also accepted straight from CONFIRMED
+  // (frontends that don't record the handover yet), but never before the
+  // rental has started, so a future booking can't trigger an early payout.
+  async completeBooking(bookingId: string, ownerId: string) {
+    const booking = await this.findOwnedBooking(bookingId, ownerId);
+
+    if (booking.bookingStatus === BookingStatus.COMPLETED) return booking;
+    if (
+      booking.bookingStatus !== BookingStatus.IN_PROGRESS &&
+      booking.bookingStatus !== BookingStatus.CONFIRMED
+    ) {
+      throw invalidState(
+        'Only confirmed or in-progress bookings can be marked as completed',
+      );
+    }
+
+    const now = new Date();
+    if (booking.startAt > now) {
+      throw new BadRequestException({
+        code: ERROR_CODES.BOOKING_NOT_STARTED,
+        message: 'A booking cannot be completed before it has started',
+      });
     }
 
     // The payout hold/dispute window only makes sense once the renter has
@@ -396,29 +601,42 @@ export class BookingsService {
       where: { bookingId },
     });
     if (!payment || payment.status !== PaymentStatus.HELD) {
-      throw new BadRequestException(
-        'This booking must be paid before it can be completed',
-      );
+      throw new BadRequestException({
+        code: ERROR_CODES.BOOKING_NOT_PAID,
+        message: 'This booking must be paid before it can be completed',
+      });
     }
 
-    const payoutHoldHours = Number(
-      this.config.get<string>('PAYOUT_HOLD_HOURS', '48'),
-    );
     const disputeWindowEndsAt = new Date(
-      Date.now() + payoutHoldHours * 60 * 60 * 1000,
+      now.getTime() + this.getPayoutHoldHours() * HOUR_MS,
     );
 
-    const [updatedBooking] = await this.prisma.$transaction([
-      this.prisma.booking.update({
-        where: { id: bookingId },
-        data: { bookingStatus: BookingStatus.COMPLETED },
-      }),
-      this.prisma.payment.update({
+    return this.prisma.$transaction(async (tx) => {
+      const claimed = await tx.booking.updateMany({
+        where: {
+          id: bookingId,
+          bookingStatus: {
+            in: [BookingStatus.IN_PROGRESS, BookingStatus.CONFIRMED],
+          },
+        },
+        data: { bookingStatus: BookingStatus.COMPLETED, returnedAt: now },
+      });
+      if (claimed.count === 0) {
+        // Lost a race with a concurrent complete/cancel — report the state
+        // that won instead of starting a second dispute window.
+        const current = await tx.booking.findUniqueOrThrow({
+          where: { id: bookingId },
+        });
+        if (current.bookingStatus === BookingStatus.COMPLETED) return current;
+        throw invalidState(
+          `Cannot complete booking with status ${current.bookingStatus}`,
+        );
+      }
+      await tx.payment.update({
         where: { id: payment.id },
         data: { disputeWindowEndsAt },
-      }),
-    ]);
-
-    return updatedBooking;
+      });
+      return tx.booking.findUniqueOrThrow({ where: { id: bookingId } });
+    });
   }
 }
