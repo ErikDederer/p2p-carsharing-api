@@ -6,6 +6,7 @@ import { PrismaService } from 'prisma/prisma.service';
 import { BookingsService } from 'src/bookings/bookings.service';
 import { BookingExpiryService } from 'src/bookings/booking-expiry.service';
 import { CancellationService } from 'src/refunds/cancellation.service';
+import { DepositsService } from 'src/deposits/deposits.service';
 import {
   createRenter,
   insertBooking,
@@ -25,6 +26,7 @@ describe('Booking double-booking guard (PostgreSQL)', () => {
     prisma,
     config,
     {} as CancellationService,
+    {} as DepositsService,
   );
 
   let carId: string;
@@ -193,6 +195,9 @@ describe('Booking double-booking guard (PostgreSQL)', () => {
       prisma,
       config,
       {} as SchedulerRegistry,
+      {
+        scheduleRelease: () => Promise.resolve(),
+      } as unknown as DepositsService,
     );
     await expiry.run();
 
