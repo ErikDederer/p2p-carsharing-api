@@ -9,6 +9,7 @@ import {
 import Stripe from 'stripe';
 import { PrismaService } from 'prisma/prisma.service';
 import { BookingExpiryService } from './booking-expiry.service';
+import { DepositsService } from 'src/deposits/deposits.service';
 
 describe('BookingExpiryService', () => {
   const now = new Date('2026-08-01T12:00:00.000Z');
@@ -33,7 +34,10 @@ describe('BookingExpiryService', () => {
     ...patch,
   });
 
+  let depositsService: { scheduleRelease: jest.Mock };
+
   beforeEach(() => {
+    depositsService = { scheduleRelease: jest.fn() };
     stripe = {
       paymentIntents: {
         cancel: jest.fn().mockResolvedValue({ status: 'canceled' }),
@@ -54,6 +58,7 @@ describe('BookingExpiryService', () => {
       prisma as unknown as PrismaService,
       { get: jest.fn() } as unknown as ConfigService,
       {} as SchedulerRegistry,
+      depositsService as unknown as DepositsService,
     );
   });
 
@@ -142,7 +147,7 @@ describe('BookingExpiryService', () => {
     expect(prisma.$transaction).toHaveBeenCalledTimes(1);
   });
 
-  it('also releases an authorized deposit hold', async () => {
+  it('schedules any deposit for release instead of blocking the expiry on it', async () => {
     prisma.booking.findMany.mockResolvedValue([
       overdue({
         payment: null,
@@ -156,15 +161,12 @@ describe('BookingExpiryService', () => {
 
     await service.run(now);
 
-    expect(stripe.paymentIntents.cancel).toHaveBeenCalledWith(
-      'pi_dep',
-      {},
-      expect.anything(),
+    expect(stripe.paymentIntents.cancel).not.toHaveBeenCalled();
+    expect(depositsService.scheduleRelease).toHaveBeenCalledWith(
+      'b1',
+      now,
+      prisma,
     );
-    expect(prisma.deposit.updateMany).toHaveBeenCalledWith({
-      where: { id: 'dep1', status: DepositStatus.AUTHORIZED },
-      data: { status: DepositStatus.EXPIRED },
-    });
   });
 
   it('one failing booking does not stop the rest of the batch', async () => {

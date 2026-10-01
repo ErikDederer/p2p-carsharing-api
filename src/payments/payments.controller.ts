@@ -29,4 +29,17 @@ export class PaymentsController {
 
     return { payment, deposit };
   }
+
+  // The deposit opens DEPOSIT_OPENS_HOURS_BEFORE_START before the rental —
+  // usually later than the rental payment. The frontend calls this once
+  // checkout returned deposit.status === 'SCHEDULED' and opensAt has come.
+  @Post('deposit')
+  @HttpCode(HttpStatus.CREATED)
+  @ApiOperation({
+    summary:
+      'Create (or resume) the deposit PaymentIntent for a confirmed booking',
+  })
+  deposit(@Body() dto: CheckoutDto, @CurrentUser() user: AuthUser) {
+    return this.depositsService.ensureDeposit(dto.bookingId, user.id);
+  }
 }

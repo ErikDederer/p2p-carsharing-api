@@ -16,6 +16,7 @@ import {
 import { PrismaService } from 'prisma/prisma.service';
 import { CreateBookingDto } from './dto/create-bookings.dto';
 import { CancellationService } from 'src/refunds/cancellation.service';
+import { DepositsService } from 'src/deposits/deposits.service';
 import { ERROR_CODES } from 'src/common/errors/error-codes';
 import { isExclusionViolation } from 'src/common/prisma/prisma-errors';
 import { calculateBookingTerms, centsToDecimal } from './booking-terms';
@@ -58,6 +59,7 @@ export class BookingsService {
     private prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly cancellationService: CancellationService,
+    private readonly depositsService: DepositsService,
   ) {}
 
   private getPaymentDueHours(): number {
@@ -636,6 +638,14 @@ export class BookingsService {
         where: { id: payment.id },
         data: { disputeWindowEndsAt },
       });
+      // The deposit goes back at the same moment the owner payout becomes
+      // due — but on its own schedule (DepositReleaseService), so a failed
+      // payout can't keep the renter's deposit.
+      await this.depositsService.scheduleRelease(
+        bookingId,
+        disputeWindowEndsAt,
+        tx,
+      );
       return tx.booking.findUniqueOrThrow({ where: { id: bookingId } });
     });
   }

@@ -5,9 +5,10 @@ import { BookingExpiryService } from './booking-expiry.service';
 import { PrismaService } from 'prisma/prisma.service';
 import { AuthModule } from 'src/auth/auth.module';
 import { RefundsModule } from 'src/refunds/refunds.module';
+import { DepositsModule } from 'src/deposits/deposits.module';
 
 @Module({
-  imports: [AuthModule, RefundsModule],
+  imports: [AuthModule, RefundsModule, DepositsModule],
   controllers: [BookingsController],
   providers: [BookingsService, BookingExpiryService, PrismaService],
 })
