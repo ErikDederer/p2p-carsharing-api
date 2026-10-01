@@ -1,16 +1,19 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { AuthTokenPurpose, NotificationType, Prisma } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { LoginDto, RegisterDto } from './dto/auth.dto';
 import { AuthResponse } from './auth.types';
 import { toUserResponse } from './auth.mapper';
+import { AccountTokensService } from './account-tokens.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
 import { hash, compare } from 'bcryptjs';
 import { createHash, randomUUID } from 'crypto';
 import { ERROR_CODES } from 'src/common/errors/error-codes';
@@ -29,7 +32,139 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly jwt: JwtService,
     private readonly config: ConfigService,
+    private readonly accountTokens: AccountTokensService,
+    private readonly notifications: NotificationsService,
   ) {}
+
+  private appUrl(path: string, token: string): string {
+    const base =
+      this.config.get<string>('APP_PUBLIC_URL') ??
+      (this.config.get<string>('FRONTEND_URL') ?? '').split(',')[0].trim();
+    return `${base.replace(/\/$/, '')}${path}?token=${encodeURIComponent(token)}`;
+  }
+
+  private getResetTtlMinutes(): number {
+    return Number(this.config.get<string>('PASSWORD_RESET_TTL_MINUTES', '30'));
+  }
+
+  private getVerificationTtlHours(): number {
+    return Number(
+      this.config.get<string>('EMAIL_VERIFICATION_TTL_HOURS', '24'),
+    );
+  }
+
+  // Always answers the same way — whether the e-mail exists must not be
+  // observable (no account enumeration).
+  async requestPasswordReset(rawEmail: string): Promise<{ message: string }> {
+    const email = rawEmail.toLowerCase().trim();
+    const user = await this.prisma.user.findUnique({ where: { email } });
+    if (user && !user.deletedAt && !user.isBlocked) {
+      const ttlMinutes = this.getResetTtlMinutes();
+      await this.prisma.$transaction(async (tx) => {
+        const issued = await this.accountTokens.issue(
+          user.id,
+          AuthTokenPurpose.PASSWORD_RESET,
+          ttlMinutes * 60 * 1000,
+          tx,
+        );
+        await this.notifications.enqueue(
+          {
+            userId: user.id,
+            type: NotificationType.PASSWORD_RESET,
+            dedupeKey: `password-reset:${issued.id}`,
+            payload: {
+              link: this.appUrl('/reset-password', issued.token),
+              ttlMinutes,
+            },
+          },
+          tx,
+        );
+      });
+    }
+    return {
+      message: 'If an account exists for this e-mail, a reset link was sent',
+    };
+  }
+
+  // Sets the new password and signs the user out everywhere.
+  async resetPassword(
+    token: string,
+    password: string,
+  ): Promise<{ message: string }> {
+    const hashed = await hash(password, 10);
+    await this.prisma.$transaction(async (tx) => {
+      const userId = await this.accountTokens.consume(
+        token,
+        AuthTokenPurpose.PASSWORD_RESET,
+        tx,
+      );
+      const user = userId
+        ? await tx.user.findUnique({ where: { id: userId } })
+        : null;
+      if (!user || user.deletedAt || user.isBlocked) {
+        throw new BadRequestException({
+          code: ERROR_CODES.INVALID_OR_EXPIRED_TOKEN,
+          message: 'This link is invalid or has expired',
+        });
+      }
+      await tx.user.update({ where: { id: user.id }, data: { hashed } });
+      await tx.refreshToken.updateMany({
+        where: { userId: user.id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+    });
+    return { message: 'Password updated' };
+  }
+
+  async requestEmailVerification(userId: string): Promise<{ message: string }> {
+    const user = await this.prisma.user.findUniqueOrThrow({
+      where: { id: userId },
+    });
+    if (user.isVerified) return { message: 'E-mail already verified' };
+    const ttlHours = this.getVerificationTtlHours();
+    await this.prisma.$transaction(async (tx) => {
+      const issued = await this.accountTokens.issue(
+        user.id,
+        AuthTokenPurpose.EMAIL_VERIFICATION,
+        ttlHours * 60 * 60 * 1000,
+        tx,
+      );
+      await this.notifications.enqueue(
+        {
+          userId: user.id,
+          type: NotificationType.EMAIL_VERIFICATION,
+          dedupeKey: `email-verification:${issued.id}`,
+          payload: {
+            link: this.appUrl('/verify-email', issued.token),
+            ttlHours,
+          },
+        },
+        tx,
+      );
+    });
+    return { message: 'Verification e-mail sent' };
+  }
+
+  async verifyEmail(token: string): Promise<{ message: string }> {
+    await this.prisma.$transaction(async (tx) => {
+      const userId = await this.accountTokens.consume(
+        token,
+        AuthTokenPurpose.EMAIL_VERIFICATION,
+        tx,
+      );
+      if (!userId) {
+        throw new BadRequestException({
+          code: ERROR_CODES.INVALID_OR_EXPIRED_TOKEN,
+          message: 'This link is invalid or has expired',
+        });
+      }
+      await tx.user.update({
+        where: { id: userId },
+        data: { isVerified: true },
+      });
+    });
+    return { message: 'E-mail verified' };
+  }
 
   private hashToken(token: string): string {
     return createHash('sha256').update(token).digest('hex');
@@ -75,6 +210,9 @@ export class AuthService {
       user.id,
       user.email,
     );
+    // Registration must not fail because the mail couldn't be queued; the
+    // user can request a new link.
+    await this.requestEmailVerification(user.id).catch(() => undefined);
     return { accessToken, refreshToken, user: toUserResponse(user) };
   }
 

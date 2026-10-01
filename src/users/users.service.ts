@@ -1,6 +1,11 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { UserRole } from '@prisma/client';
 import type { AuthUser } from 'src/auth/auth.types';
+import { ERROR_CODES } from 'src/common/errors/error-codes';
 import { UpdateUserProfileData } from './users.update.profiles';
 import { UsersRepository } from './users.repository';
 import { CloudinaryService } from '../common/cloudinary/cloudinary.service';
@@ -80,6 +85,15 @@ export class UsersService {
 
   async softDelete(userId: string) {
     await this.findMe(userId);
+    const blockers = await this.repo.findDeletionBlockers(userId);
+    if (blockers.length > 0) {
+      throw new BadRequestException({
+        code: ERROR_CODES.ACCOUNT_HAS_OBLIGATIONS,
+        message:
+          'The account still has active bookings or money in flight. Finish or cancel them first.',
+        details: { blockers },
+      });
+    }
     return this.repo.softDelete(userId);
   }
 }
