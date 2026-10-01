@@ -5,10 +5,36 @@ import {
 } from '@nestjs/common';
 import { PaymentStatus } from '@prisma/client';
 import { PrismaService } from 'prisma/prisma.service';
+import { PayoutsRepository } from 'src/payouts/payouts.repository';
+
+const PROCESSING_LEASE_MS = 10 * 60 * 1000;
 
 @Injectable()
 export class AdminPayoutsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly payoutsRepo: PayoutsRepository,
+  ) {}
+
+  // Failed, dead-lettered and stuck transfers — each is money still owed
+  // to an owner (amountOwner), with the last error.
+  problems() {
+    return this.payoutsRepo.findProblems(
+      100,
+      new Date(Date.now() - PROCESSING_LEASE_MS),
+    );
+  }
+
+  // Re-queues a FAILED / DEAD_LETTER transfer with a fresh retry budget;
+  // the payout job executes it on its next run.
+  async retry(bookingId: string) {
+    if (!(await this.payoutsRepo.requeue(bookingId))) {
+      throw new NotFoundException(
+        'No FAILED or DEAD_LETTER transfer for this booking',
+      );
+    }
+    return this.prisma.transferRecord.findUnique({ where: { bookingId } });
+  }
 
   private async findPaymentOrThrow(bookingId: string) {
     const payment = await this.prisma.payment.findUnique({

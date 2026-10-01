@@ -7,5 +7,6 @@ import { PayoutJobService } from './payout-job.service';
 @Module({
   controllers: [PayoutsController],
   providers: [PayoutsRepository, PayoutJobService, PrismaService],
+  exports: [PayoutsRepository],
 })
 export class PayoutsModule {}

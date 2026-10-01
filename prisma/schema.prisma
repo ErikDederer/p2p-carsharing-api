@@ -341,20 +341,33 @@ enum TransferStatus {
   DEAD_LETTER
 }
 
+// RENTAL_PAYOUT    — owner's share of a completed rental (payout job)
+// CANCELLATION_FEE — owner's share of a forfeited cancellation fee; owed to
+//                    the owner even if the transfer has to be retried
+enum TransferKind {
+  RENTAL_PAYOUT
+  CANCELLATION_FEE
+}
+
 model TransferRecord {
   id               String         @id @default(uuid(7))
   bookingId        String         @unique @map("booking_id")
+  kind             TransferKind   @default(RENTAL_PAYOUT)
   stripeTransferId String?        @unique @map("stripe_transfer_id")
   amountOwner      Int            @map("amount_owner")
   amountPlatform   Int            @map("amount_platform")
   status           TransferStatus @default(PENDING)
   attempts         Int            @default(0)
+  // When a PENDING/FAILED transfer may be (re)tried; PROCESSING rows older
+  // than the payout lease are recovered after a crash.
+  nextAttemptAt    DateTime?      @map("next_attempt_at")
   lastError        String?        @map("last_error")
   executedAt       DateTime?      @map("executed_at")
   createdAt        DateTime       @default(now()) @map("created_at")
   updatedAt        DateTime       @updatedAt @map("updated_at")
   booking          Booking        @relation(fields: [bookingId], references: [id])
 
+  @@index([status, nextAttemptAt])
   @@map("transfer_records")
 }
 
@@ -426,15 +439,26 @@ model WebhookEvent {
   @@map("webhook_events")
 }
 
+// A refund is recorded *before* Stripe is called (status "requested") so
+// a crash or Stripe outage can't lose it; RefundsProcessor submits it and
+// retries. After that, status mirrors Stripe's Refund.status (pending,
+// requires_action, succeeded, failed, canceled) — a submitted refund is
+// not a completed one until Stripe says succeeded.
 model Refund {
-  id             String   @id @default(uuid(7))
-  paymentId      String   @map("payment_id")
+  id             String    @id @default(uuid(7))
+  paymentId      String    @map("payment_id")
   amount         Int
   reason         String
-  stripeRefundId String   @unique @map("stripe_refund_id")
-  status         String
-  createdAt      DateTime @default(now()) @map("created_at")
-  payment        Payment  @relation(fields: [paymentId], references: [id])
+  stripeRefundId String?   @unique @map("stripe_refund_id")
+  status         String    @default("requested")
+  attempts       Int       @default(0)
+  nextAttemptAt  DateTime? @map("next_attempt_at")
+  lockedUntil    DateTime? @map("locked_until")
+  lastError      String?   @map("last_error")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @default(now()) @updatedAt @map("updated_at")
+  payment        Payment   @relation(fields: [paymentId], references: [id])
 
+  @@index([status, nextAttemptAt])
   @@map("refunds")
 }

@@ -1,3 +1,4 @@
+import { PayoutsRepository } from 'src/payouts/payouts.repository';
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { PaymentStatus } from '@prisma/client';
@@ -15,6 +16,7 @@ describe('AdminPayoutsService', () => {
       providers: [
         AdminPayoutsService,
         { provide: PrismaService, useValue: prisma },
+        { provide: PayoutsRepository, useValue: {} },
       ],
     }).compile();
 

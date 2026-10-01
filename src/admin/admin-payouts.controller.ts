@@ -1,6 +1,9 @@
 import {
   Controller,
+  Get,
+  HttpCode,
   Param,
+  Post,
   ParseUUIDPipe,
   Patch,
   UseGuards,
@@ -26,6 +29,21 @@ export class AdminPayoutsController {
   @ApiOperation({ summary: 'Freeze a payout pending dispute resolution' })
   hold(@Param('bookingId', ParseUUIDPipe) bookingId: string) {
     return this.adminPayoutsService.hold(bookingId);
+  }
+
+  @Get('problems')
+  @ApiOperation({
+    summary: 'Failed, dead-lettered or stuck transfers (amounts still owed)',
+  })
+  problems() {
+    return this.adminPayoutsService.problems();
+  }
+
+  @Post(':bookingId/retry')
+  @HttpCode(200)
+  @ApiOperation({ summary: 'Retry a FAILED / DEAD_LETTER transfer' })
+  retry(@Param('bookingId', ParseUUIDPipe) bookingId: string) {
+    return this.adminPayoutsService.retry(bookingId);
   }
 
   @Patch(':bookingId/release')
