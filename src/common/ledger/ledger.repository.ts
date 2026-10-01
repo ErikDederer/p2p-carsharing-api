@@ -125,4 +125,32 @@ export class LedgerRepository {
       tx,
     );
   }
+
+  // A refund that Stripe reports as failed/canceled never left the
+  // platform: reverse the recordRefund entry so escrow is correct again.
+  recordRefundReversal(
+    refundId: string,
+    amount: number,
+    currency = 'eur',
+    tx?: Prisma.TransactionClient,
+  ) {
+    return this.write(
+      [
+        {
+          account: LedgerAccount.PLATFORM_ESCROW,
+          direction: LedgerDirection.DEBIT,
+          amount,
+        },
+        {
+          account: LedgerAccount.CASH_CLEARING,
+          direction: LedgerDirection.CREDIT,
+          amount,
+        },
+      ],
+      'REFUND_REVERSAL',
+      refundId,
+      currency,
+      tx,
+    );
+  }
 }

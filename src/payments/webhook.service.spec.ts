@@ -1,201 +1,131 @@
-import { Test, TestingModule } from '@nestjs/testing';
-import { ConfigService } from '@nestjs/config';
 import { BadRequestException } from '@nestjs/common';
-import { DepositStatus, PaymentStatus } from '@prisma/client';
-import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
+import { ConfigService } from '@nestjs/config';
+import { WebhookEventStatus } from '@prisma/client';
+import Stripe from 'stripe';
 import { WebhookService } from './webhook.service';
-import { PaymentsRepository } from './payments.repository';
-import {
-  WebhookEventsRepository,
-  DUPLICATE_EVENT,
-} from './webhook-events.repository';
-import { LedgerRepository } from 'src/common/ledger/ledger.repository';
-import { DepositsRepository } from 'src/deposits/deposits.repository';
+import { WebhookEventsRepository } from './webhook-events.repository';
+import { WebhookProcessorService } from './webhook-processor.service';
 
 describe('WebhookService', () => {
   let service: WebhookService;
   let stripe: { webhooks: { constructEvent: jest.Mock } };
-  let webhookEventsRepo: { recordOnce: jest.Mock; markProcessed: jest.Mock };
-  let paymentsRepo: { findByBookingId: jest.Mock; updateStatus: jest.Mock };
-  let ledgerRepo: { recordCapture: jest.Mock };
-  let depositsRepo: { findByBookingId: jest.Mock; updateStatus: jest.Mock };
+  let repo: { recordOnce: jest.Mock };
+  let processor: { process: jest.Mock };
+  let secrets: Record<string, string | undefined>;
 
-  beforeEach(async () => {
+  const event = {
+    id: 'evt_1',
+    type: 'payment_intent.succeeded',
+    account: undefined,
+    data: { object: { id: 'pi_1' } },
+  } as unknown as Stripe.Event;
+
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+  beforeEach(() => {
     stripe = { webhooks: { constructEvent: jest.fn() } };
-    webhookEventsRepo = { recordOnce: jest.fn(), markProcessed: jest.fn() };
-    paymentsRepo = { findByBookingId: jest.fn(), updateStatus: jest.fn() };
-    ledgerRepo = { recordCapture: jest.fn() };
-    depositsRepo = { findByBookingId: jest.fn(), updateStatus: jest.fn() };
-
-    const module: TestingModule = await Test.createTestingModule({
-      providers: [
-        WebhookService,
-        { provide: STRIPE_CLIENT, useValue: stripe },
-        {
-          provide: ConfigService,
-          useValue: { getOrThrow: jest.fn(() => 'whsec_test') },
-        },
-        { provide: WebhookEventsRepository, useValue: webhookEventsRepo },
-        { provide: PaymentsRepository, useValue: paymentsRepo },
-        { provide: LedgerRepository, useValue: ledgerRepo },
-        { provide: DepositsRepository, useValue: depositsRepo },
-      ],
-    }).compile();
-
-    service = module.get(WebhookService);
+    repo = { recordOnce: jest.fn() };
+    processor = { process: jest.fn().mockResolvedValue(undefined) };
+    secrets = { STRIPE_WEBHOOK_SECRET: 'whsec_platform' };
+    service = new WebhookService(
+      stripe as unknown as Stripe,
+      {
+        getOrThrow: jest.fn((k: string) => secrets[k]),
+        get: jest.fn((k: string) => secrets[k]),
+      } as unknown as ConfigService,
+      repo as unknown as WebhookEventsRepository,
+      processor as unknown as WebhookProcessorService,
+    );
   });
 
   describe('verifyAndParse', () => {
-    it('throws BadRequestException when the signature is invalid', () => {
+    it('verifies against the raw body bytes', () => {
+      stripe.webhooks.constructEvent.mockReturnValue(event);
+      const raw = Buffer.from('{"id":"evt_1"}');
+
+      service.verifyAndParse(raw, 'sig');
+
+      expect(stripe.webhooks.constructEvent).toHaveBeenCalledWith(
+        raw,
+        'sig',
+        'whsec_platform',
+      );
+    });
+
+    it('accepts events signed with the Connect endpoint secret', () => {
+      secrets.STRIPE_CONNECT_WEBHOOK_SECRET = 'whsec_connect';
+      stripe.webhooks.constructEvent.mockImplementation(
+        (_b: Buffer, _s: string, secret: string) => {
+          if (secret !== 'whsec_connect') throw new Error('mismatch');
+          return event;
+        },
+      );
+
+      expect(service.verifyAndParse(Buffer.from('{}'), 'sig')).toBe(event);
+    });
+
+    it('throws BadRequestException when no secret matches', () => {
       stripe.webhooks.constructEvent.mockImplementation(() => {
         throw new Error('signature mismatch');
       });
 
-      expect(() =>
-        service.verifyAndParse(Buffer.from('{}'), 'bad-sig'),
-      ).toThrow(BadRequestException);
+      expect(() => service.verifyAndParse(Buffer.from('{}'), 'bad')).toThrow(
+        BadRequestException,
+      );
     });
   });
 
   describe('handle', () => {
-    const paymentIntentEvent = (
-      type: string,
-      bookingId?: string,
-      kind?: string,
-    ): any => ({
-      id: 'evt_1',
-      type,
-      data: {
-        object: {
-          id: 'pi_1',
-          metadata: bookingId ? { bookingId, ...(kind ? { kind } : {}) } : {},
-        },
-      },
-    });
-
-    it('short-circuits on a duplicate event without touching Payment state', async () => {
-      webhookEventsRepo.recordOnce.mockResolvedValue(DUPLICATE_EVENT);
-
-      const result = await service.handle(
-        paymentIntentEvent('payment_intent.succeeded', 'booking1'),
-      );
-
-      expect(result).toEqual({ received: true, duplicate: true });
-      expect(paymentsRepo.findByBookingId).not.toHaveBeenCalled();
-    });
-
-    it('moves the Payment to HELD and records the capture in the ledger', async () => {
-      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we1' });
-      paymentsRepo.findByBookingId.mockResolvedValue({
-        id: 'payment1',
-        status: PaymentStatus.CREATED,
-        amountTotal: 15000,
-        currency: 'eur',
+    it('stores the event, answers, then processes it', async () => {
+      repo.recordOnce.mockResolvedValue({
+        id: 'row1',
+        status: WebhookEventStatus.RECEIVED,
+        duplicate: false,
       });
 
-      await service.handle(
-        paymentIntentEvent('payment_intent.succeeded', 'booking1'),
+      await expect(service.handle(event)).resolves.toEqual({ received: true });
+      expect(repo.recordOnce).toHaveBeenCalledWith(
+        expect.objectContaining({ stripeEventId: 'evt_1', objectId: 'pi_1' }),
       );
 
-      expect(paymentsRepo.updateStatus).toHaveBeenCalledWith(
-        'payment1',
-        PaymentStatus.HELD,
-        { capturedAt: expect.any(Date) },
-      );
-      expect(ledgerRepo.recordCapture).toHaveBeenCalledWith(
-        'payment1',
-        15000,
-        'eur',
-      );
-      expect(webhookEventsRepo.markProcessed).toHaveBeenCalledWith('we1');
+      await flush();
+      expect(processor.process).toHaveBeenCalledWith('row1');
     });
 
-    it('ignores a redelivered event that would move a terminal payment backwards', async () => {
-      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we2' });
-      paymentsRepo.findByBookingId.mockResolvedValue({
-        id: 'payment1',
-        status: PaymentStatus.HELD,
+    it('propagates a storage failure so Stripe gets a 5xx and redelivers', async () => {
+      repo.recordOnce.mockRejectedValue(new Error('db down'));
+
+      await expect(service.handle(event)).rejects.toThrow('db down');
+      await flush();
+      expect(processor.process).not.toHaveBeenCalled();
+    });
+
+    it('does not reprocess a duplicate of an already processed event', async () => {
+      repo.recordOnce.mockResolvedValue({
+        id: 'row1',
+        status: WebhookEventStatus.PROCESSED,
+        duplicate: true,
       });
 
-      await service.handle(
-        paymentIntentEvent('payment_intent.payment_failed', 'booking1'),
-      );
-
-      expect(paymentsRepo.updateStatus).not.toHaveBeenCalled();
-      expect(ledgerRepo.recordCapture).not.toHaveBeenCalled();
-      expect(webhookEventsRepo.markProcessed).toHaveBeenCalledWith('we2');
+      await expect(service.handle(event)).resolves.toEqual({
+        received: true,
+        duplicate: true,
+      });
+      await flush();
+      expect(processor.process).not.toHaveBeenCalled();
     });
 
-    it('records the event but does not throw when no Payment exists for the booking', async () => {
-      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we3' });
-      paymentsRepo.findByBookingId.mockResolvedValue(null);
-
-      const result = await service.handle(
-        paymentIntentEvent('payment_intent.succeeded', 'booking-unknown'),
-      );
-
-      expect(result).toEqual({ received: true });
-      expect(paymentsRepo.updateStatus).not.toHaveBeenCalled();
-    });
-
-    it('ignores event types it does not handle', async () => {
-      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we4' });
-
-      await service.handle(paymentIntentEvent('charge.dispute.created'));
-
-      expect(paymentsRepo.findByBookingId).not.toHaveBeenCalled();
-      expect(webhookEventsRepo.markProcessed).toHaveBeenCalledWith('we4');
-    });
-
-    it('marks the event with an error instead of throwing when processing fails', async () => {
-      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we5' });
-      paymentsRepo.findByBookingId.mockRejectedValue(new Error('db down'));
-
-      const result = await service.handle(
-        paymentIntentEvent('payment_intent.succeeded', 'booking1'),
-      );
-
-      expect(result).toEqual({ received: true });
-      expect(webhookEventsRepo.markProcessed).toHaveBeenCalledWith(
-        'we5',
-        'db down',
-      );
-    });
-
-    it('routes a deposit-kind event to the Deposit, not the Payment', async () => {
-      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we6' });
-      depositsRepo.findByBookingId.mockResolvedValue({
-        id: 'deposit1',
-        status: DepositStatus.AUTHORIZED,
+    it('treats a redelivery of a FAILED event as a retry (not a lost event)', async () => {
+      repo.recordOnce.mockResolvedValue({
+        id: 'row1',
+        status: WebhookEventStatus.FAILED,
+        duplicate: true,
       });
 
-      await service.handle(
-        paymentIntentEvent('payment_intent.succeeded', 'booking1', 'deposit'),
-      );
+      await service.handle(event);
+      await flush();
 
-      expect(paymentsRepo.findByBookingId).not.toHaveBeenCalled();
-      expect(depositsRepo.updateStatus).toHaveBeenCalledWith(
-        'deposit1',
-        DepositStatus.CHARGED,
-      );
-    });
-
-    it('does not clobber a Deposit that already left AUTHORIZED', async () => {
-      webhookEventsRepo.recordOnce.mockResolvedValue({ id: 'we7' });
-      depositsRepo.findByBookingId.mockResolvedValue({
-        id: 'deposit1',
-        status: DepositStatus.RELEASED,
-      });
-
-      await service.handle(
-        paymentIntentEvent(
-          'payment_intent.payment_failed',
-          'booking1',
-          'deposit',
-        ),
-      );
-
-      expect(depositsRepo.updateStatus).not.toHaveBeenCalled();
+      expect(processor.process).toHaveBeenCalledWith('row1');
     });
   });
 });
