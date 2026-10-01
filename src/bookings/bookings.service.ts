@@ -9,6 +9,7 @@ import {
   BookingActor,
   BookingStatus,
   CarStatus,
+  NotificationType,
   DepositStatus,
   PaymentStatus,
   PeriodType,
@@ -17,6 +18,8 @@ import { PrismaService } from 'prisma/prisma.service';
 import { CreateBookingDto } from './dto/create-bookings.dto';
 import { CancellationService } from 'src/refunds/cancellation.service';
 import { DepositsService } from 'src/deposits/deposits.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
+import { bookingSummary } from 'src/notifications/notification-templates';
 import { ERROR_CODES } from 'src/common/errors/error-codes';
 import { isExclusionViolation } from 'src/common/prisma/prisma-errors';
 import { calculateBookingTerms, centsToDecimal } from './booking-terms';
@@ -60,6 +63,7 @@ export class BookingsService {
     private readonly config: ConfigService,
     private readonly cancellationService: CancellationService,
     private readonly depositsService: DepositsService,
+    private readonly notifications: NotificationsService,
   ) {}
 
   private getPaymentDueHours(): number {
@@ -223,7 +227,7 @@ export class BookingsService {
     // deposit, cancellation policy) never change this booking.
     const terms = calculateBookingTerms(car, bookingStart, bookingEnd);
 
-    return this.prisma.booking.create({
+    const booking = await this.prisma.booking.create({
       data: {
         carId,
         renterId,
@@ -239,6 +243,13 @@ export class BookingsService {
         bookingStatus: BookingStatus.PENDING,
       },
     });
+    await this.notifications.enqueue({
+      userId: car.ownerId,
+      type: NotificationType.BOOKING_REQUESTED,
+      dedupeKey: `booking-requested:${booking.id}`,
+      payload: bookingSummary(booking, car),
+    });
+    return booking;
   }
 
   // 2. Get bookings made by the current user (Renter mode)
@@ -473,6 +484,16 @@ export class BookingsService {
         `Cannot confirm booking with status ${current.bookingStatus}`,
       );
     }
+    await this.notifications.enqueue({
+      userId: current.renterId,
+      type: NotificationType.BOOKING_CONFIRMED,
+      dedupeKey: `booking-confirmed:${current.id}`,
+      payload: {
+        ...bookingSummary(current, booking.car),
+        amountCents: current.totalPriceCents,
+        paymentDueAt: current.paymentDueAt?.toISOString() ?? null,
+      },
+    });
     return current;
   }
 

@@ -10,6 +10,7 @@ import {
   BookingActor,
   BookingStatus,
   CancellationPolicy,
+  NotificationType,
   PaymentStatus,
   TransferKind,
   TransferStatus,
@@ -23,6 +24,8 @@ import { ERROR_CODES } from 'src/common/errors/error-codes';
 import { DepositsService } from 'src/deposits/deposits.service';
 import { settleCancellation } from './cancellation-settlement';
 import { RefundsProcessor } from './refunds-processor.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
+import { bookingSummary } from 'src/notifications/notification-templates';
 
 // Payment states in which the PaymentIntent may still be paid — cancelling
 // the booking must cancel it at Stripe too.
@@ -57,6 +60,7 @@ export class CancellationService {
     private readonly config: ConfigService,
     private readonly depositsService: DepositsService,
     private readonly refundsProcessor: RefundsProcessor,
+    private readonly notifications: NotificationsService,
   ) {}
 
   private getCancellationFeeOwnerShareBps(): number {
@@ -105,6 +109,27 @@ export class CancellationService {
             openIntentId: null,
           };
         }
+
+        // The other party learns about it (both, when admin/system cancels)
+        const car = await tx.car.findUniqueOrThrow({
+          where: { id: booking.carId },
+        });
+        const recipients = [
+          initiator !== BookingActor.RENTER ? booking.renterId : null,
+          initiator !== BookingActor.OWNER ? terms.ownerId : null,
+        ].filter((id): id is string => !!id);
+        await this.notifications.enqueue(
+          recipients.map((userId) => ({
+            userId,
+            type: NotificationType.BOOKING_CANCELLED,
+            dedupeKey: `booking-cancelled:${bookingId}:${userId}`,
+            payload: {
+              ...bookingSummary(booking, car),
+              cancelledBy: initiator.toLowerCase(),
+            },
+          })),
+          tx,
+        );
 
         const payment = await tx.payment.findUnique({ where: { bookingId } });
         if (!payment) {

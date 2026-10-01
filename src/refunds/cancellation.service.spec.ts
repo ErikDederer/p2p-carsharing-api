@@ -14,6 +14,7 @@ import { LedgerRepository } from 'src/common/ledger/ledger.repository';
 import { DepositsService } from 'src/deposits/deposits.service';
 import { CancellationService } from './cancellation.service';
 import { RefundsProcessor } from './refunds-processor.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
 
 const HOUR = 60 * 60 * 1000;
 const NOW = new Date('2026-09-01T12:00:00Z');
@@ -31,11 +32,13 @@ describe('CancellationService', () => {
     };
     refund: { create: jest.Mock };
     transferRecord: { create: jest.Mock };
+    car: { findUniqueOrThrow: jest.Mock };
     $transaction: jest.Mock;
   };
   let ledger: { recordRelease: jest.Mock };
   let deposits: { releaseNow: jest.Mock };
   let refunds: { process: jest.Mock };
+  let notifications: { enqueue: jest.Mock };
 
   const terms = {
     ownerId: 'owner1',
@@ -48,6 +51,14 @@ describe('CancellationService', () => {
     amountTotal: 20000,
     currency: 'eur',
     status: PaymentStatus.HELD,
+  };
+  const cancelledBooking = {
+    id: 'b1',
+    carId: 'car1',
+    renterId: 'renter1',
+    startAt: new Date('2026-09-05T12:00:00Z'),
+    endAt: new Date('2026-09-07T12:00:00Z'),
+    bookingStatus: BookingStatus.CANCELLED,
   };
   const cancel = (startInHours: number, initiator: BookingActor) =>
     service.cancelWithRefund(
@@ -63,10 +74,7 @@ describe('CancellationService', () => {
     prisma = {
       booking: {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-        findUniqueOrThrow: jest.fn().mockResolvedValue({
-          id: 'b1',
-          bookingStatus: BookingStatus.CANCELLED,
-        }),
+        findUniqueOrThrow: jest.fn().mockResolvedValue(cancelledBooking),
       },
       payment: {
         findUnique: jest.fn().mockResolvedValue(held),
@@ -76,11 +84,17 @@ describe('CancellationService', () => {
       },
       refund: { create: jest.fn().mockResolvedValue({ id: 'r1' }) },
       transferRecord: { create: jest.fn() },
+      car: {
+        findUniqueOrThrow: jest
+          .fn()
+          .mockResolvedValue({ brand: 'VW', model: 'Golf' }),
+      },
       $transaction: jest.fn((fn: (tx: unknown) => unknown) => fn(prisma)),
     };
     ledger = { recordRelease: jest.fn() };
     deposits = { releaseNow: jest.fn().mockResolvedValue(undefined) };
     refunds = { process: jest.fn().mockResolvedValue(undefined) };
+    notifications = { enqueue: jest.fn() };
     service = new CancellationService(
       stripe as unknown as Stripe,
       prisma as unknown as PrismaService,
@@ -90,6 +104,7 @@ describe('CancellationService', () => {
       } as unknown as ConfigService,
       deposits as unknown as DepositsService,
       refunds as unknown as RefundsProcessor,
+      notifications as unknown as NotificationsService,
     );
   });
 
@@ -202,6 +217,25 @@ describe('CancellationService', () => {
       bookingStatus: BookingStatus.CANCELLED,
     });
   });
+
+  it.each([
+    [BookingActor.RENTER, ['owner1']],
+    [BookingActor.OWNER, ['renter1']],
+    [BookingActor.ADMIN, ['renter1', 'owner1']],
+  ])(
+    'notifies the other party in the same transaction (%s cancels)',
+    async (initiator, recipients) => {
+      await cancel(100, initiator);
+
+      const [items, tx] = notifications.enqueue.mock.calls[0] as [
+        { userId: string; dedupeKey: string }[],
+        unknown,
+      ];
+      expect(items.map((n) => n.userId)).toEqual(recipients);
+      expect(items[0].dedupeKey).toBe(`booking-cancelled:b1:${recipients[0]}`);
+      expect(tx).toBe(prisma);
+    },
+  );
 
   it('a repeated cancel is idempotent: no second refund', async () => {
     prisma.booking.updateMany.mockResolvedValue({ count: 0 });

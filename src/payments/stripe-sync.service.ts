@@ -5,6 +5,7 @@ import {
   DepositActionType,
   DepositHoldStrategy,
   DepositStatus,
+  NotificationType,
   PaymentStatus,
 } from '@prisma/client';
 import Stripe from 'stripe';
@@ -12,6 +13,8 @@ import { PrismaService } from 'prisma/prisma.service';
 import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
 import { CancellationService } from 'src/refunds/cancellation.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
+import { bookingSummary } from 'src/notifications/notification-templates';
 import { resolvePaymentTransition } from './payment-state-machine';
 import { PermanentWebhookError } from './webhook-errors';
 
@@ -53,6 +56,7 @@ export class StripeSyncService {
     private readonly prisma: PrismaService,
     private readonly ledgerRepo: LedgerRepository,
     private readonly cancellationService: CancellationService,
+    private readonly notifications: NotificationsService,
   ) {}
 
   async syncPaymentIntent(paymentIntentId: string): Promise<void> {
@@ -147,6 +151,24 @@ export class StripeSyncService {
           payment.currency,
           tx,
         );
+        const booking = await tx.booking.findUniqueOrThrow({
+          where: { id: payment.bookingId },
+          include: { car: true },
+        });
+        if (PAYABLE_BOOKING_STATUSES.includes(booking.bookingStatus)) {
+          await this.notifications.enqueue(
+            [booking.renterId, booking.car.ownerId].map((userId) => ({
+              userId,
+              type: NotificationType.BOOKING_PAID,
+              dedupeKey: `booking-paid:${payment.id}:${userId}`,
+              payload: {
+                ...bookingSummary(booking, booking.car),
+                amountCents: payment.amountTotal,
+              },
+            })),
+            tx,
+          );
+        }
       }
     });
 
@@ -305,7 +327,11 @@ export class StripeSyncService {
     const refund = await this.stripe.refunds.retrieve(stripeRefundId);
     const local = await this.prisma.refund.findUnique({
       where: { stripeRefundId },
-      include: { payment: { select: { currency: true } } },
+      include: {
+        payment: {
+          select: { currency: true, booking: { select: { renterId: true } } },
+        },
+      },
     });
     if (!local && refund.metadata?.refundId) {
       // Our own refund whose Stripe id isn't stored yet (RefundsProcessor
@@ -346,6 +372,20 @@ export class StripeSyncService {
       });
       if (updated.count !== 1) {
         throw new Error(`Refund ${local.id} changed concurrently, retrying`);
+      }
+      if (status === 'succeeded' || REFUND_NOT_SENT.has(status)) {
+        await this.notifications.enqueue(
+          {
+            userId: local.payment.booking.renterId,
+            type:
+              status === 'succeeded'
+                ? NotificationType.REFUND_SUCCEEDED
+                : NotificationType.REFUND_FAILED,
+            dedupeKey: `refund-${status}:${local.id}`,
+            payload: { amountCents: local.amount },
+          },
+          tx,
+        );
       }
       if (REFUND_NOT_SENT.has(status) && !REFUND_NOT_SENT.has(local.status)) {
         await this.ledgerRepo.recordRefundReversal(

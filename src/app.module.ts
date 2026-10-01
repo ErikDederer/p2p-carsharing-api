@@ -25,6 +25,7 @@ import { LedgerModule } from './common/ledger/ledger.module';
 import { AdminPayoutsModule } from './admin/admin-payouts.module';
 import { RefundsModule } from './refunds/refunds.module';
 import { DepositsModule } from './deposits/deposits.module';
+import { NotificationsModule } from './notifications/notifications.module';
 
 @Module({
   imports: [
@@ -64,10 +65,14 @@ import { DepositsModule } from './deposits/deposits.module';
         ttl: 60000,
         limit: 100,
       },
+      // Every named throttler applies to every route (@nestjs/throttler v6),
+      // so this one's default must not be stricter than 'global' — it used
+      // to cap the whole API at 10 req/min per IP. Sensitive routes tighten
+      // it with @Throttle({ auth: { ... } }).
       {
         name: 'auth',
         ttl: 60000,
-        limit: 10,
+        limit: 100,
       },
     ]),
     HealthModule,
@@ -80,6 +85,7 @@ import { DepositsModule } from './deposits/deposits.module';
     AdminPayoutsModule,
     RefundsModule,
     DepositsModule,
+    NotificationsModule,
   ],
   controllers: [],
   providers: [

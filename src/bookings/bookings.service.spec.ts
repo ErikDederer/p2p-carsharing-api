@@ -17,6 +17,7 @@ import {
 import { PrismaService } from 'prisma/prisma.service';
 import { CancellationService } from 'src/refunds/cancellation.service';
 import { DepositsService } from 'src/deposits/deposits.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
 import { BookingsService } from './bookings.service';
 
 const NOW = new Date('2026-08-01T12:00:00.000Z');
@@ -64,6 +65,7 @@ describe('BookingsService', () => {
   let config: { get: jest.Mock };
   let cancellationService: { cancelWithRefund: jest.Mock };
   let depositsService: { scheduleRelease: jest.Mock };
+  let notifications: { enqueue: jest.Mock };
 
   beforeEach(async () => {
     jest.useFakeTimers().setSystemTime(NOW);
@@ -71,6 +73,7 @@ describe('BookingsService', () => {
     config = { get: jest.fn((_key: string, fallback: unknown) => fallback) };
     cancellationService = { cancelWithRefund: jest.fn() };
     depositsService = { scheduleRelease: jest.fn() };
+    notifications = { enqueue: jest.fn() };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -79,6 +82,7 @@ describe('BookingsService', () => {
         { provide: ConfigService, useValue: config },
         { provide: CancellationService, useValue: cancellationService },
         { provide: DepositsService, useValue: depositsService },
+        { provide: NotificationsService, useValue: notifications },
       ],
     }).compile();
 
