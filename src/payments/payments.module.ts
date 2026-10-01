@@ -7,6 +7,9 @@ import { PaymentsRepository } from './payments.repository';
 import { WebhookController } from './webhook.controller';
 import { WebhookService } from './webhook.service';
 import { WebhookEventsRepository } from './webhook-events.repository';
+import { WebhookProcessorService } from './webhook-processor.service';
+import { StripeSyncService } from './stripe-sync.service';
+import { PaymentReconciliationService } from './payment-reconciliation.service';
 
 @Module({
   imports: [DepositsModule],
@@ -16,7 +19,15 @@ import { WebhookEventsRepository } from './webhook-events.repository';
     PaymentsRepository,
     WebhookService,
     WebhookEventsRepository,
+    WebhookProcessorService,
+    StripeSyncService,
+    PaymentReconciliationService,
     PrismaService,
+  ],
+  exports: [
+    WebhookEventsRepository,
+    WebhookProcessorService,
+    PaymentReconciliationService,
   ],
 })
 export class PaymentsModule {}
