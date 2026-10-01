@@ -3,6 +3,9 @@ import { PrismaService } from 'prisma/prisma.service';
 import { resolveTestDatabase } from './test-database';
 
 const TABLES = [
+  'notifications',
+  'auth_tokens',
+  'deposit_actions',
   'ledger_entries',
   'webhook_events',
   'refunds',

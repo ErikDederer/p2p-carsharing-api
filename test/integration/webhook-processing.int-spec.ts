@@ -10,6 +10,7 @@ import { PrismaService } from 'prisma/prisma.service';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
 import { StripeSyncService } from 'src/payments/stripe-sync.service';
 import { CancellationService } from 'src/refunds/cancellation.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
 import { WebhookEventsRepository } from 'src/payments/webhook-events.repository';
 import { WebhookProcessorService } from 'src/payments/webhook-processor.service';
 import {
@@ -48,6 +49,7 @@ describe('Webhook processing (PostgreSQL)', () => {
     prisma,
     new LedgerRepository(prisma),
     { refundLatePayment: jest.fn() } as unknown as CancellationService,
+    new NotificationsService(prisma),
   );
   const processor = new WebhookProcessorService(
     repo,
