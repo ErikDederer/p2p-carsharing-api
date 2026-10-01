@@ -1,4 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { UserRole } from '@prisma/client';
+import type { AuthUser } from 'src/auth/auth.types';
 import { UpdateUserProfileData } from './users.update.profiles';
 import { UsersRepository } from './users.repository';
 import { CloudinaryService } from '../common/cloudinary/cloudinary.service';
@@ -60,8 +62,14 @@ export class UsersService {
     return this.repo.update(userId, { avatarUrl: null });
   }
 
-  async findById(id: string) {
-    const user = await this.repo.findById(id);
+  // Email, phone and account flags of another user are visible only to
+  // admins (and to the user themselves); everyone else gets the public
+  // profile.
+  async findById(id: string, viewer: AuthUser) {
+    const canSeePrivate = viewer.role === UserRole.admin || viewer.id === id;
+    const user = canSeePrivate
+      ? await this.repo.findById(id)
+      : await this.repo.findPublicById(id);
 
     if (!user) {
       throw new NotFoundException(`User with ID ${id} not found`);

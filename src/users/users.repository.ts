@@ -17,6 +17,23 @@ export class UsersRepository {
     createdAt: true,
   };
 
+  // What any signed-in user may see about someone else — no contact
+  // details or account flags.
+  public readonly publicProfileSelect = {
+    id: true,
+    firstName: true,
+    lastName: true,
+    avatarUrl: true,
+    createdAt: true,
+  };
+
+  async findPublicById(id: string) {
+    return this.prisma.user.findUnique({
+      where: { id, deletedAt: null },
+      select: this.publicProfileSelect,
+    });
+  }
+
   async findById(id: string) {
     return this.prisma.user.findUnique({
       where: { id, deletedAt: null },

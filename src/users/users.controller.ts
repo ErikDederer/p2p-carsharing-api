@@ -26,6 +26,7 @@ import {
 import { JwtAuthGuard } from 'src/common/guards/jwt.guard';
 import { CurrentUser } from 'src/common/decorator/current-user.decorator';
 import { UsersService } from './users.service';
+import type { AuthUser } from 'src/auth/auth.types';
 import * as usersUpdateProfile from './users.update.profiles';
 import { ZodValidationPipe } from 'src/common/pipes/zod-validation.pipe';
 
@@ -125,10 +126,17 @@ export class UsersController {
 
   @Get('/:id')
   @ApiOperation({ summary: 'Get user by ID' })
-  @ApiResponse({ status: 200, description: 'User profile' })
+  @ApiResponse({
+    status: 200,
+    description:
+      'Public profile (id, firstName, lastName, avatarUrl, createdAt); email, phone and isBlocked only for admins or the user themselves',
+  })
   @ApiResponse({ status: 400, description: 'Invalid UUID' })
   @ApiResponse({ status: 404, description: 'User not found' })
-  async getUserById(@Param('id', ParseUUIDPipe) id: string) {
-    return this.usersService.findById(id);
+  async getUserById(
+    @Param('id', ParseUUIDPipe) id: string,
+    @CurrentUser() user: AuthUser,
+  ) {
+    return this.usersService.findById(id, user);
   }
 }
