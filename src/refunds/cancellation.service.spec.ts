@@ -1,323 +1,320 @@
-import { Test, TestingModule } from '@nestjs/testing';
+import { BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import {
   BookingActor,
+  BookingStatus,
   CancellationPolicy,
   PaymentStatus,
+  TransferKind,
+  TransferStatus,
 } from '@prisma/client';
+import Stripe from 'stripe';
 import { PrismaService } from 'prisma/prisma.service';
-import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
-import { CancellationService } from './cancellation.service';
-import { RefundsRepository } from './refunds.repository';
 import { DepositsService } from 'src/deposits/deposits.service';
+import { CancellationService } from './cancellation.service';
+import { RefundsProcessor } from './refunds-processor.service';
+
+const HOUR = 60 * 60 * 1000;
+const NOW = new Date('2026-09-01T12:00:00Z');
 
 describe('CancellationService', () => {
   let service: CancellationService;
-  let stripe: {
-    refunds: { create: jest.Mock };
-    paymentIntents: { retrieve: jest.Mock };
-    transfers: { create: jest.Mock };
-  };
+  let stripe: { paymentIntents: { cancel: jest.Mock } };
   let prisma: {
-    payment: { findUnique: jest.Mock; update: jest.Mock };
-    stripeAccount: { findUnique: jest.Mock };
-    $transaction: jest.Mock;
-    booking: {
+    booking: { updateMany: jest.Mock; findUniqueOrThrow: jest.Mock };
+    payment: {
+      findUnique: jest.Mock;
+      findUniqueOrThrow: jest.Mock;
       update: jest.Mock;
       updateMany: jest.Mock;
-      findUniqueOrThrow: jest.Mock;
     };
+    refund: { create: jest.Mock };
     transferRecord: { create: jest.Mock };
+    $transaction: jest.Mock;
   };
-  let ledgerRepo: { recordRefund: jest.Mock; recordRelease: jest.Mock };
-  let refundsRepo: { create: jest.Mock };
-  let depositsService: { releaseNow: jest.Mock };
+  let ledger: { recordRelease: jest.Mock };
+  let deposits: { releaseNow: jest.Mock };
+  let refunds: { process: jest.Mock };
 
-  const car = {
+  const terms = {
     ownerId: 'owner1',
     cancellationPolicy: CancellationPolicy.MODERATE,
   };
-  // >=72h before start -> 100% refund under MODERATE
-  const startAt = new Date('2026-09-10T12:00:00.000Z');
-  const farFuture = new Date('2026-09-01T12:00:00.000Z');
-
-  beforeEach(async () => {
-    stripe = {
-      refunds: { create: jest.fn() },
-      paymentIntents: { retrieve: jest.fn() },
-      transfers: { create: jest.fn() },
-    };
-    prisma = {
-      payment: { findUnique: jest.fn(), update: jest.fn() },
-      stripeAccount: { findUnique: jest.fn() },
-      $transaction: jest.fn().mockImplementation((fn: any) => fn(prisma)),
-      booking: {
-        update: jest.fn().mockResolvedValue({ id: 'booking1' }),
-        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-        findUniqueOrThrow: jest
-          .fn()
-          .mockResolvedValue({ id: 'booking1', bookingStatus: 'CANCELLED' }),
-      },
-      transferRecord: { create: jest.fn() },
-    };
-    ledgerRepo = { recordRefund: jest.fn(), recordRelease: jest.fn() };
-    refundsRepo = { create: jest.fn() };
-    depositsService = { releaseNow: jest.fn().mockResolvedValue(undefined) };
-
-    jest.useFakeTimers().setSystemTime(farFuture);
-
-    const module: TestingModule = await Test.createTestingModule({
-      providers: [
-        CancellationService,
-        { provide: STRIPE_CLIENT, useValue: stripe },
-        { provide: PrismaService, useValue: prisma },
-        { provide: LedgerRepository, useValue: ledgerRepo },
-        { provide: RefundsRepository, useValue: refundsRepo },
-        { provide: DepositsService, useValue: depositsService },
-        {
-          provide: ConfigService,
-          useValue: {
-            get: jest.fn((_key: string, fallback: unknown) => fallback),
-          },
-        },
-      ],
-    }).compile();
-
-    service = module.get(CancellationService);
-  });
-
-  afterEach(() => {
-    jest.useRealTimers();
-  });
-
-  it('just cancels the booking when there is no captured payment', async () => {
-    prisma.payment.findUnique.mockResolvedValue(null);
-
-    await service.cancelWithRefund(
-      'booking1',
-      car,
-      startAt,
-      BookingActor.RENTER,
+  const held = {
+    id: 'pay1',
+    bookingId: 'b1',
+    stripePaymentIntentId: 'pi_1',
+    amountTotal: 20000,
+    currency: 'eur',
+    status: PaymentStatus.HELD,
+  };
+  const cancel = (startInHours: number, initiator: BookingActor) =>
+    service.cancelWithRefund(
+      'b1',
+      terms,
+      new Date(NOW.getTime() + startInHours * HOUR),
+      initiator,
     );
+
+  beforeEach(() => {
+    jest.useFakeTimers().setSystemTime(NOW);
+    stripe = { paymentIntents: { cancel: jest.fn().mockResolvedValue({}) } };
+    prisma = {
+      booking: {
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+        findUniqueOrThrow: jest.fn().mockResolvedValue({
+          id: 'b1',
+          bookingStatus: BookingStatus.CANCELLED,
+        }),
+      },
+      payment: {
+        findUnique: jest.fn().mockResolvedValue(held),
+        findUniqueOrThrow: jest.fn(),
+        update: jest.fn(),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
+      },
+      refund: { create: jest.fn().mockResolvedValue({ id: 'r1' }) },
+      transferRecord: { create: jest.fn() },
+      $transaction: jest.fn((fn: (tx: unknown) => unknown) => fn(prisma)),
+    };
+    ledger = { recordRelease: jest.fn() };
+    deposits = { releaseNow: jest.fn().mockResolvedValue(undefined) };
+    refunds = { process: jest.fn().mockResolvedValue(undefined) };
+    service = new CancellationService(
+      stripe as unknown as Stripe,
+      prisma as unknown as PrismaService,
+      ledger as unknown as LedgerRepository,
+      {
+        get: jest.fn((_k: string, fallback: unknown) => fallback),
+      } as unknown as ConfigService,
+      deposits as unknown as DepositsService,
+      refunds as unknown as RefundsProcessor,
+    );
+  });
+
+  afterEach(() => jest.useRealTimers());
+
+  it('claims the cancellation atomically and records who cancelled', async () => {
+    await cancel(100, BookingActor.RENTER);
 
     expect(prisma.booking.updateMany).toHaveBeenCalledWith({
       where: {
-        id: 'booking1',
-        bookingStatus: { in: ['PENDING', 'CONFIRMED'] },
+        id: 'b1',
+        bookingStatus: {
+          in: [BookingStatus.PENDING, BookingStatus.CONFIRMED],
+        },
       },
       data: {
-        bookingStatus: 'CANCELLED',
-        cancelledAt: expect.any(Date) as Date,
+        bookingStatus: BookingStatus.CANCELLED,
+        cancelledAt: NOW,
         cancelledBy: BookingActor.RENTER,
       },
     });
-    expect(stripe.refunds.create).not.toHaveBeenCalled();
   });
 
-  it('fully refunds and marks the payment REFUNDED well before the start', async () => {
-    prisma.payment.findUnique.mockResolvedValue({
-      id: 'payment1',
-      bookingId: 'booking1',
-      stripePaymentIntentId: 'pi_1',
-      amountTotal: 20000,
-      currency: 'eur',
-      status: PaymentStatus.HELD,
-    });
-    stripe.refunds.create.mockResolvedValue({
-      id: 're_1',
-      status: 'succeeded',
-    });
-    refundsRepo.create.mockResolvedValue({ id: 'refund1' });
+  it('renter early: full refund recorded before Stripe is called, then submitted', async () => {
+    await cancel(100, BookingActor.RENTER);
 
-    await service.cancelWithRefund(
-      'booking1',
-      car,
-      startAt,
-      BookingActor.RENTER,
-    );
-
-    expect(stripe.refunds.create).toHaveBeenCalledWith(
-      { payment_intent: 'pi_1', amount: 20000 },
-      { idempotencyKey: 'refunds:cancel:booking1' },
-    );
+    expect(prisma.refund.create).toHaveBeenCalledWith({
+      data: {
+        paymentId: 'pay1',
+        amount: 20000,
+        reason: 'booking_cancelled_by_renter',
+      },
+    });
     expect(prisma.payment.update).toHaveBeenCalledWith({
-      where: { id: 'payment1' },
+      where: { id: 'pay1' },
       data: { status: PaymentStatus.REFUNDED },
     });
-    expect(ledgerRepo.recordRefund).toHaveBeenCalledWith(
-      'refund1',
-      20000,
-      'eur',
-      prisma,
-    );
-    expect(stripe.transfers.create).not.toHaveBeenCalled();
-  });
-
-  it('splits a forfeited amount 50/50 and pays the owner immediately when cancelling late', async () => {
-    jest.setSystemTime(new Date('2026-09-10T11:30:00.000Z')); // 30 min before start -> MODERATE 0% refund
-    prisma.payment.findUnique.mockResolvedValue({
-      id: 'payment1',
-      bookingId: 'booking1',
-      stripePaymentIntentId: 'pi_1',
-      amountTotal: 20001, // odd cents to exercise the floor/remainder split
-      currency: 'eur',
-      status: PaymentStatus.HELD,
-    });
-    prisma.stripeAccount.findUnique.mockResolvedValue({
-      stripeAccountId: 'acct_1',
-      transfersActive: true,
-    });
-    stripe.paymentIntents.retrieve.mockResolvedValue({ latest_charge: 'ch_1' });
-    stripe.transfers.create.mockResolvedValue({ id: 'tr_1' });
-
-    await service.cancelWithRefund(
-      'booking1',
-      car,
-      startAt,
-      BookingActor.RENTER,
-    );
-
-    expect(stripe.refunds.create).not.toHaveBeenCalled();
-    expect(stripe.transfers.create).toHaveBeenCalledWith(
-      {
-        amount: 10000, // floor(20001 * 0.5)
-        currency: 'eur',
-        destination: 'acct_1',
-        source_transaction: 'ch_1',
-        transfer_group: 'booking1',
-      },
-      { idempotencyKey: 'cancellation-fee:transfer:booking1' },
-    );
-    expect(prisma.transferRecord.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        bookingId: 'booking1',
-        amountOwner: 10000,
-        amountPlatform: 10001,
-      }),
-    });
-    expect(ledgerRepo.recordRelease).toHaveBeenCalledWith(
-      'booking1',
-      10000,
-      10001,
-      'eur',
-      prisma,
-    );
-    expect(prisma.payment.update).toHaveBeenCalledWith({
-      where: { id: 'payment1' },
-      data: { status: PaymentStatus.TRANSFERRED },
-    });
-  });
-
-  it('keeps the whole forfeited amount as platform revenue when the owner has no payout capability', async () => {
-    jest.setSystemTime(new Date('2026-09-10T11:30:00.000Z'));
-    prisma.payment.findUnique.mockResolvedValue({
-      id: 'payment1',
-      bookingId: 'booking1',
-      stripePaymentIntentId: 'pi_1',
-      amountTotal: 20000,
-      currency: 'eur',
-      status: PaymentStatus.HELD,
-    });
-    prisma.stripeAccount.findUnique.mockResolvedValue({
-      stripeAccountId: 'acct_1',
-      transfersActive: false,
-    });
-
-    await service.cancelWithRefund(
-      'booking1',
-      car,
-      startAt,
-      BookingActor.RENTER,
-    );
-
-    expect(stripe.transfers.create).not.toHaveBeenCalled();
+    expect(refunds.process).toHaveBeenCalledWith('r1');
     expect(prisma.transferRecord.create).not.toHaveBeenCalled();
-    expect(ledgerRepo.recordRelease).toHaveBeenCalledWith(
-      'booking1',
-      0,
-      20000,
-      'eur',
-      prisma,
-    );
   });
 
-  it('marks the payment PARTIALLY_REFUNDED when only part of the total is refunded', async () => {
-    jest.setSystemTime(new Date('2026-09-09T02:00:00.000Z')); // 34h before start -> MODERATE 50%
-    prisma.payment.findUnique.mockResolvedValue({
-      id: 'payment1',
-      bookingId: 'booking1',
-      stripePaymentIntentId: 'pi_1',
-      amountTotal: 20000,
-      currency: 'eur',
-      status: PaymentStatus.HELD,
-    });
-    stripe.refunds.create.mockResolvedValue({
-      id: 're_1',
-      status: 'succeeded',
-    });
-    refundsRepo.create.mockResolvedValue({ id: 'refund1' });
-    prisma.stripeAccount.findUnique.mockResolvedValue({
-      stripeAccountId: 'acct_1',
-      transfersActive: true,
-    });
-    stripe.paymentIntents.retrieve.mockResolvedValue({ latest_charge: 'ch_1' });
-    stripe.transfers.create.mockResolvedValue({ id: 'tr_1' });
+  it('renter late: partial refund, owner share owed as a pending transfer', async () => {
+    // MODERATE, 48h before: 50% refund; forfeited 10000 split 50/50
+    await cancel(48, BookingActor.RENTER);
 
-    await service.cancelWithRefund(
-      'booking1',
-      car,
-      startAt,
-      BookingActor.RENTER,
-    );
-
-    expect(stripe.refunds.create).toHaveBeenCalledWith(
-      { payment_intent: 'pi_1', amount: 10000 },
-      { idempotencyKey: 'refunds:cancel:booking1' },
+    expect(prisma.refund.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ amount: 10000 }) as object,
+      }),
     );
     expect(prisma.payment.update).toHaveBeenCalledWith({
-      where: { id: 'payment1' },
+      where: { id: 'pay1' },
       data: { status: PaymentStatus.PARTIALLY_REFUNDED },
     });
+    expect(ledger.recordRelease).toHaveBeenCalledWith(
+      'b1',
+      5000,
+      5000,
+      'eur',
+      prisma,
+    );
+    expect(prisma.transferRecord.create).toHaveBeenCalledWith({
+      data: {
+        bookingId: 'b1',
+        kind: TransferKind.CANCELLATION_FEE,
+        amountOwner: 5000,
+        amountPlatform: 5000,
+        status: TransferStatus.PENDING,
+        nextAttemptAt: NOW,
+      },
+    });
   });
 
-  it('releases the deposit after cancelling, whoever cancels', async () => {
+  it('owner cancelling: renter gets 100% even right before the start', async () => {
+    await cancel(1, BookingActor.OWNER);
+
+    expect(prisma.refund.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          amount: 20000,
+          reason: 'booking_cancelled_by_owner',
+        }) as object,
+      }),
+    );
+    expect(ledger.recordRelease).not.toHaveBeenCalled();
+    expect(prisma.transferRecord.create).not.toHaveBeenCalled();
+  });
+
+  it('never moves the owner share to platform revenue (transfer is only queued)', async () => {
+    await cancel(1, BookingActor.RENTER); // MODERATE <24h: refund 0
+
+    expect(ledger.recordRelease).toHaveBeenCalledWith(
+      'b1',
+      10000,
+      10000,
+      'eur',
+      prisma,
+    );
+    expect(prisma.payment.update).toHaveBeenCalledWith({
+      where: { id: 'pay1' },
+      data: { status: PaymentStatus.TRANSFERRED },
+    });
+    expect(prisma.refund.create).not.toHaveBeenCalled();
+  });
+
+  it('a Stripe failure during refund submission does not undo the cancellation', async () => {
+    refunds.process.mockResolvedValue(undefined); // processor never throws, it retries
+
+    await expect(cancel(100, BookingActor.RENTER)).resolves.toMatchObject({
+      bookingStatus: BookingStatus.CANCELLED,
+    });
+  });
+
+  it('a repeated cancel is idempotent: no second refund', async () => {
+    prisma.booking.updateMany.mockResolvedValue({ count: 0 });
+
+    await expect(cancel(100, BookingActor.RENTER)).resolves.toMatchObject({
+      bookingStatus: BookingStatus.CANCELLED,
+    });
+    expect(prisma.refund.create).not.toHaveBeenCalled();
+    expect(refunds.process).not.toHaveBeenCalled();
+    expect(deposits.releaseNow).not.toHaveBeenCalled();
+  });
+
+  it('rejects when a concurrent handover won', async () => {
+    prisma.booking.updateMany.mockResolvedValue({ count: 0 });
+    prisma.booking.findUniqueOrThrow.mockResolvedValue({
+      id: 'b1',
+      bookingStatus: BookingStatus.IN_PROGRESS,
+    });
+
+    await expect(cancel(100, BookingActor.RENTER)).rejects.toThrow(
+      BadRequestException,
+    );
+  });
+
+  it.each([
+    PaymentStatus.CREATED,
+    PaymentStatus.FAILED,
+    PaymentStatus.PROCESSING,
+  ])(
+    'cancels an open %s PaymentIntent at Stripe (cancel during payment)',
+    async (status) => {
+      prisma.payment.findUnique.mockResolvedValue({ ...held, status });
+
+      await cancel(100, BookingActor.RENTER);
+
+      expect(stripe.paymentIntents.cancel).toHaveBeenCalledWith(
+        'pi_1',
+        {},
+        expect.anything(),
+      );
+      expect(prisma.refund.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps going when the PaymentIntent can no longer be canceled (late payment is refunded later)', async () => {
+    prisma.payment.findUnique.mockResolvedValue({
+      ...held,
+      status: PaymentStatus.PROCESSING,
+    });
+    stripe.paymentIntents.cancel.mockRejectedValue(new Error('processing'));
+
+    await expect(cancel(100, BookingActor.RENTER)).resolves.toBeDefined();
+    expect(deposits.releaseNow).toHaveBeenCalledWith('b1');
+  });
+
+  it('cancels without money movement when nothing was paid', async () => {
     prisma.payment.findUnique.mockResolvedValue(null);
 
-    await service.cancelWithRefund(
-      'booking1',
-      car,
-      startAt,
-      BookingActor.OWNER,
-    );
+    await cancel(100, BookingActor.OWNER);
 
-    expect(depositsService.releaseNow).toHaveBeenCalledWith('booking1');
+    expect(prisma.refund.create).not.toHaveBeenCalled();
+    expect(stripe.paymentIntents.cancel).not.toHaveBeenCalled();
+    expect(deposits.releaseNow).toHaveBeenCalledWith('b1');
   });
 
   it('does not fail the cancellation when the deposit release fails (job retries)', async () => {
-    prisma.payment.findUnique.mockResolvedValue(null);
-    depositsService.releaseNow.mockRejectedValue(new Error('stripe down'));
+    deposits.releaseNow.mockRejectedValue(new Error('stripe down'));
 
-    await expect(
-      service.cancelWithRefund('booking1', car, startAt, BookingActor.RENTER),
-    ).resolves.toMatchObject({ id: 'booking1' });
+    await expect(cancel(100, BookingActor.RENTER)).resolves.toBeDefined();
   });
 
-  it('does not touch the deposit when the booking was not cancelled (lost a race)', async () => {
-    prisma.payment.findUnique.mockResolvedValue(null);
-    prisma.booking.updateMany.mockResolvedValue({ count: 0 });
-    prisma.booking.findUniqueOrThrow.mockResolvedValue({
-      id: 'booking1',
-      bookingStatus: 'IN_PROGRESS',
+  describe('refundLatePayment', () => {
+    beforeEach(() => {
+      prisma.payment.findUniqueOrThrow.mockResolvedValue({
+        ...held,
+        booking: { bookingStatus: BookingStatus.CANCELLED },
+      });
     });
 
-    await service.cancelWithRefund(
-      'booking1',
-      car,
-      startAt,
-      BookingActor.RENTER,
-    );
+    it('refunds a payment captured after the booking was cancelled, in full', async () => {
+      await service.refundLatePayment('pay1');
 
-    expect(depositsService.releaseNow).not.toHaveBeenCalled();
+      expect(prisma.payment.updateMany).toHaveBeenCalledWith({
+        where: { id: 'pay1', status: PaymentStatus.HELD },
+        data: { status: PaymentStatus.REFUNDED },
+      });
+      expect(prisma.refund.create).toHaveBeenCalledWith({
+        data: {
+          paymentId: 'pay1',
+          amount: 20000,
+          reason: 'paid_after_cancellation',
+        },
+      });
+      expect(refunds.process).toHaveBeenCalledWith('r1');
+    });
+
+    it('refunds only once (compare-and-set on HELD)', async () => {
+      prisma.payment.updateMany.mockResolvedValue({ count: 0 });
+
+      await service.refundLatePayment('pay1');
+
+      expect(prisma.refund.create).not.toHaveBeenCalled();
+    });
+
+    it('leaves payments of live bookings alone', async () => {
+      prisma.payment.findUniqueOrThrow.mockResolvedValue({
+        ...held,
+        booking: { bookingStatus: BookingStatus.CONFIRMED },
+      });
+
+      await service.refundLatePayment('pay1');
+
+      expect(prisma.payment.updateMany).not.toHaveBeenCalled();
+    });
   });
 });

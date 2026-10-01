@@ -71,6 +71,7 @@ export class PaymentReconciliationService implements OnModuleInit {
     const refunds = await this.prisma.refund.findMany({
       where: {
         status: { in: ['pending', 'requires_action'] },
+        stripeRefundId: { not: null },
         createdAt: { lte: cutoff },
       },
       select: { stripeRefundId: true },
@@ -78,6 +79,7 @@ export class PaymentReconciliationService implements OnModuleInit {
       take: BATCH_SIZE,
     });
     for (const refund of refunds) {
+      if (!refund.stripeRefundId) continue;
       await this.sync
         .syncRefund(refund.stripeRefundId)
         .catch((err) =>
@@ -98,7 +100,9 @@ export class PaymentReconciliationService implements OnModuleInit {
     if (payment) {
       await this.sync.syncPaymentIntent(payment.stripePaymentIntentId);
       for (const refund of payment.refunds) {
-        await this.sync.syncRefund(refund.stripeRefundId);
+        if (refund.stripeRefundId) {
+          await this.sync.syncRefund(refund.stripeRefundId);
+        }
       }
     }
     if (deposit) {

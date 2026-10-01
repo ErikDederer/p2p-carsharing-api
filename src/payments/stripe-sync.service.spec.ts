@@ -9,6 +9,7 @@ import { PrismaService } from 'prisma/prisma.service';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
 import { StripeSyncService } from './stripe-sync.service';
 import { PermanentWebhookError } from './webhook-errors';
+import { CancellationService } from 'src/refunds/cancellation.service';
 
 describe('StripeSyncService', () => {
   let service: StripeSyncService;
@@ -57,7 +58,10 @@ describe('StripeSyncService', () => {
       ...patch,
     }) as unknown as Stripe.PaymentIntent;
 
+  let cancellation: { refundLatePayment: jest.Mock };
+
   beforeEach(() => {
+    cancellation = { refundLatePayment: jest.fn() };
     stripe = {
       paymentIntents: { retrieve: jest.fn().mockResolvedValue(intent()) },
       refunds: { retrieve: jest.fn() },
@@ -96,6 +100,7 @@ describe('StripeSyncService', () => {
       stripe as unknown as Stripe,
       prisma as unknown as PrismaService,
       ledger as unknown as LedgerRepository,
+      cancellation as unknown as CancellationService,
     );
   });
 
@@ -133,6 +138,23 @@ describe('StripeSyncService', () => {
           }) as object,
         }),
       );
+    });
+
+    it('refunds a payment that lands after the booking was cancelled', async () => {
+      prisma.booking.findUnique.mockResolvedValue({
+        bookingStatus: BookingStatus.CANCELLED,
+      });
+
+      await service.syncPaymentIntent('pi_1');
+
+      expect(ledger.recordCapture).toHaveBeenCalled();
+      expect(cancellation.refundLatePayment).toHaveBeenCalledWith('pay1');
+    });
+
+    it('does not refund a payment for a live booking', async () => {
+      await service.syncPaymentIntent('pi_1');
+
+      expect(cancellation.refundLatePayment).not.toHaveBeenCalled();
     });
 
     it('never moves a settled payment backwards', async () => {
