@@ -15,6 +15,7 @@ import { DepositsService } from 'src/deposits/deposits.service';
 import { PayoutsRepository } from 'src/payouts/payouts.repository';
 import { CancellationService } from 'src/refunds/cancellation.service';
 import { RefundsProcessor } from 'src/refunds/refunds-processor.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
 import {
   createRenter,
   insertBooking,
@@ -56,6 +57,7 @@ describe('Cancellation & refunds (PostgreSQL)', () => {
     config,
     { releaseNow: () => Promise.resolve() } as unknown as DepositsService,
     refunds,
+    new NotificationsService(prisma),
   );
 
   let bookingId: string;

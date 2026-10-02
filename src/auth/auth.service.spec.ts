@@ -3,6 +3,8 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { PrismaService } from 'prisma/prisma.service';
 import { AuthService } from './auth.service';
+import { AccountTokensService } from './account-tokens.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
 
 describe('AuthService.refresh', () => {
   let service: AuthService;
@@ -49,6 +51,8 @@ describe('AuthService.refresh', () => {
         get: jest.fn((_key: string, fallback: unknown) => fallback),
         getOrThrow: jest.fn(() => 'refresh-secret'),
       } as unknown as ConfigService,
+      {} as AccountTokensService,
+      { enqueue: jest.fn() } as unknown as NotificationsService,
     );
   });
 

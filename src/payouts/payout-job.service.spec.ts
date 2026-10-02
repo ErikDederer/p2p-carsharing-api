@@ -5,6 +5,7 @@ import Stripe from 'stripe';
 import { PrismaService } from 'prisma/prisma.service';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
 import { PayoutJobService } from './payout-job.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
 import { ALREADY_CLAIMED, PayoutsRepository } from './payouts.repository';
 
 describe('PayoutJobService', () => {
@@ -88,6 +89,9 @@ describe('PayoutJobService', () => {
         get: jest.fn((_k: string, fallback: unknown) => fallback),
       } as unknown as ConfigService,
       {} as SchedulerRegistry,
+      {
+        enqueue: jest.fn().mockResolvedValue(undefined),
+      } as unknown as NotificationsService,
     );
   });
 

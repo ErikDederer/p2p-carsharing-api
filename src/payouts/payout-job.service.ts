@@ -1,12 +1,18 @@
 import { Inject, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { SchedulerRegistry } from '@nestjs/schedule';
-import { PaymentStatus, TransferKind, TransferStatus } from '@prisma/client';
+import {
+  NotificationType,
+  PaymentStatus,
+  TransferKind,
+  TransferStatus,
+} from '@prisma/client';
 import Stripe from 'stripe';
 import { PrismaService } from 'prisma/prisma.service';
 import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { idempotencyKey } from 'src/common/stripe/idempotency-key.util';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
+import { NotificationsService } from 'src/notifications/notifications.service';
 import {
   PayoutsRepository,
   ALREADY_CLAIMED,
@@ -32,6 +38,7 @@ export class PayoutJobService implements OnModuleInit {
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
     private readonly schedulerRegistry: SchedulerRegistry,
+    private readonly notifications: NotificationsService,
   ) {}
 
   onModuleInit() {
@@ -187,6 +194,16 @@ export class PayoutJobService implements OnModuleInit {
         this.logger.error(
           `ALERT: transfer for booking ${booking.id} moved to DEAD_LETTER after ${record.attempts} attempts; ${record.amountOwner} still owed to the owner`,
         );
+        await this.notifications
+          .enqueue({
+            userId: booking.car.ownerId,
+            type: NotificationType.PAYOUT_FAILED,
+            dedupeKey: `payout-failed:${record.id}:${record.attempts}`,
+            payload: { amountCents: record.amountOwner },
+          })
+          .catch((e) =>
+            this.logger.error(`Could not enqueue payout notice: ${String(e)}`),
+          );
       }
     }
   }

@@ -14,7 +14,14 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { AuthService } from './auth.service';
-import { LoginDto, RefreshTokenDto, RegisterDto } from './dto/auth.dto';
+import {
+  ForgotPasswordDto,
+  LoginDto,
+  RefreshTokenDto,
+  RegisterDto,
+  ResetPasswordDto,
+  VerifyEmailDto,
+} from './dto/auth.dto';
 import { Public } from '../common/decorator/public.decorator';
 import { CurrentUser } from '../common/decorator/current-user.decorator';
 import type { AuthUser } from './auth.types';
@@ -73,5 +80,50 @@ export class AuthController {
   @ApiResponse({ status: 401, description: 'Unauthorized' })
   logout(@CurrentUser() currentUser: AuthUser, @Body() dto: RefreshTokenDto) {
     return this.authService.logout(currentUser.id, dto.refreshToken);
+  }
+
+  @Public()
+  @Throttle({ auth: { limit: 5, ttl: 60000 } })
+  @Post('/password/forgot')
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiOperation({
+    summary:
+      'Send a password reset link (same answer whether or not the e-mail exists)',
+  })
+  @ApiResponse({ status: 202, description: 'Accepted' })
+  forgotPassword(@Body() dto: ForgotPasswordDto) {
+    return this.authService.requestPasswordReset(dto.email);
+  }
+
+  @Public()
+  @Throttle({ auth: { limit: 5, ttl: 60000 } })
+  @Post('/password/reset')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Set a new password with a one-time link token; signs out all sessions',
+  })
+  @ApiResponse({ status: 200, description: 'Password updated' })
+  @ApiResponse({ status: 400, description: 'INVALID_OR_EXPIRED_TOKEN' })
+  resetPassword(@Body() dto: ResetPasswordDto) {
+    return this.authService.resetPassword(dto.token, dto.password);
+  }
+
+  @Throttle({ auth: { limit: 3, ttl: 60000 } })
+  @Post('/email/verification')
+  @HttpCode(HttpStatus.ACCEPTED)
+  @ApiOperation({ summary: 'Send a new e-mail verification link' })
+  requestEmailVerification(@CurrentUser() currentUser: AuthUser) {
+    return this.authService.requestEmailVerification(currentUser.id);
+  }
+
+  @Public()
+  @Throttle({ auth: { limit: 5, ttl: 60000 } })
+  @Post('/email/verify')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Confirm the e-mail address with a one-time token' })
+  @ApiResponse({ status: 400, description: 'INVALID_OR_EXPIRED_TOKEN' })
+  verifyEmail(@Body() dto: VerifyEmailDto) {
+    return this.authService.verifyEmail(dto.token);
   }
 }

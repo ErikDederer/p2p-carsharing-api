@@ -24,6 +24,8 @@ model User {
   cars          Car[]
   refreshTokens RefreshToken[]
   stripeAccount StripeAccount?
+  authTokens    AuthToken[]
+  notifications Notification[]
 
   @@map("users")
 }
@@ -461,4 +463,73 @@ model Refund {
 
   @@index([status, nextAttemptAt])
   @@map("refunds")
+}
+
+// ---------------------------------------------------------------------------
+// Account tokens & notifications
+// ---------------------------------------------------------------------------
+
+enum AuthTokenPurpose {
+  PASSWORD_RESET
+  EMAIL_VERIFICATION
+}
+
+// One-time, short-lived tokens. Only the SHA-256 hash is stored; the raw
+// token exists only in the link sent to the user. Consumed atomically
+// (usedAt), and issuing a new one invalidates older unused ones.
+model AuthToken {
+  id        String           @id @default(uuid(7))
+  userId    String           @map("user_id")
+  purpose   AuthTokenPurpose
+  tokenHash String           @unique @map("token_hash")
+  expiresAt DateTime         @map("expires_at")
+  usedAt    DateTime?        @map("used_at")
+  createdAt DateTime         @default(now()) @map("created_at")
+  user      User             @relation(fields: [userId], references: [id])
+
+  @@index([userId, purpose])
+  @@map("auth_tokens")
+}
+
+enum NotificationType {
+  BOOKING_REQUESTED
+  BOOKING_CONFIRMED
+  BOOKING_PAID
+  BOOKING_CANCELLED
+  BOOKING_EXPIRED
+  REFUND_SUCCEEDED
+  REFUND_FAILED
+  PAYOUT_FAILED
+  PASSWORD_RESET
+  EMAIL_VERIFICATION
+}
+
+enum NotificationStatus {
+  PENDING
+  SENT
+  FAILED
+  DEAD_LETTER
+}
+
+// Transactional outbox for e-mails. dedupeKey (unique) makes enqueueing
+// idempotent — the same business event never notifies twice. The
+// dispatcher retries with backoff; payload secrets (reset links) are
+// scrubbed once sent.
+model Notification {
+  id            String             @id @default(uuid(7))
+  userId        String             @map("user_id")
+  type          NotificationType
+  dedupeKey     String             @unique @map("dedupe_key")
+  payload       Json
+  status        NotificationStatus @default(PENDING)
+  attempts      Int                @default(0)
+  nextAttemptAt DateTime?          @map("next_attempt_at")
+  lockedUntil   DateTime?          @map("locked_until")
+  lastError     String?            @map("last_error")
+  sentAt        DateTime?          @map("sent_at")
+  createdAt     DateTime           @default(now()) @map("created_at")
+  user          User               @relation(fields: [userId], references: [id])
+
+  @@index([status, nextAttemptAt])
+  @@map("notifications")
 }

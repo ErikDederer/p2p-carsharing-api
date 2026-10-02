@@ -10,6 +10,7 @@ import { LedgerRepository } from 'src/common/ledger/ledger.repository';
 import { StripeSyncService } from './stripe-sync.service';
 import { PermanentWebhookError } from './webhook-errors';
 import { CancellationService } from 'src/refunds/cancellation.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
 
 describe('StripeSyncService', () => {
   let service: StripeSyncService;
@@ -27,7 +28,7 @@ describe('StripeSyncService', () => {
     };
     deposit: { findUnique: jest.Mock; updateMany: jest.Mock };
     depositAction: { create: jest.Mock };
-    booking: { findUnique: jest.Mock };
+    booking: { findUnique: jest.Mock; findUniqueOrThrow: jest.Mock };
     refund: { findUnique: jest.Mock; updateMany: jest.Mock };
     stripeAccount: { updateMany: jest.Mock };
     $transaction: jest.Mock;
@@ -59,9 +60,11 @@ describe('StripeSyncService', () => {
     }) as unknown as Stripe.PaymentIntent;
 
   let cancellation: { refundLatePayment: jest.Mock };
+  let notifications: { enqueue: jest.Mock };
 
   beforeEach(() => {
     cancellation = { refundLatePayment: jest.fn() };
+    notifications = { enqueue: jest.fn() };
     stripe = {
       paymentIntents: { retrieve: jest.fn().mockResolvedValue(intent()) },
       refunds: { retrieve: jest.fn() },
@@ -80,6 +83,13 @@ describe('StripeSyncService', () => {
       },
       depositAction: { create: jest.fn() },
       booking: {
+        findUniqueOrThrow: jest.fn().mockResolvedValue({
+          bookingStatus: BookingStatus.CONFIRMED,
+          renterId: 'renter1',
+          startAt: new Date('2026-09-05T12:00:00Z'),
+          endAt: new Date('2026-09-07T12:00:00Z'),
+          car: { ownerId: 'owner1', brand: 'VW', model: 'Golf' },
+        }),
         findUnique: jest
           .fn()
           .mockResolvedValue({ bookingStatus: BookingStatus.CONFIRMED }),
@@ -101,6 +111,7 @@ describe('StripeSyncService', () => {
       prisma as unknown as PrismaService,
       ledger as unknown as LedgerRepository,
       cancellation as unknown as CancellationService,
+      notifications as unknown as NotificationsService,
     );
   });
 
@@ -138,6 +149,20 @@ describe('StripeSyncService', () => {
           }) as object,
         }),
       );
+    });
+
+    it('notifies renter and owner of the payment in the capture transaction', async () => {
+      await service.syncPaymentIntent('pi_1');
+
+      const [items, tx] = notifications.enqueue.mock.calls[0] as [
+        { userId: string; type: string }[],
+        unknown,
+      ];
+      expect(items.map((n) => [n.userId, n.type])).toEqual([
+        ['renter1', 'BOOKING_PAID'],
+        ['owner1', 'BOOKING_PAID'],
+      ]);
+      expect(tx).toBe(prisma);
     });
 
     it('refunds a payment that lands after the booking was cancelled', async () => {
@@ -430,7 +455,7 @@ describe('StripeSyncService', () => {
       stripeRefundId: 're_1',
       amount: 5000,
       status: 'pending',
-      payment: { currency: 'eur' },
+      payment: { currency: 'eur', booking: { renterId: 'renter1' } },
     };
 
     beforeEach(() => prisma.refund.findUnique.mockResolvedValue(local));
@@ -445,6 +470,22 @@ describe('StripeSyncService', () => {
         data: { status: 'succeeded' },
       });
       expect(ledger.recordRefundReversal).not.toHaveBeenCalled();
+    });
+
+    it('tells the renter once the refund really succeeded', async () => {
+      stripe.refunds.retrieve.mockResolvedValue({ status: 'succeeded' });
+
+      await service.syncRefund('re_1');
+
+      expect(notifications.enqueue).toHaveBeenCalledWith(
+        {
+          userId: 'renter1',
+          type: 'REFUND_SUCCEEDED',
+          dedupeKey: 'refund-succeeded:r1',
+          payload: { amountCents: 5000 },
+        },
+        prisma,
+      );
     });
 
     it('reverses the ledger entry when the refund failed', async () => {

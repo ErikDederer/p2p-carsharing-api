@@ -48,6 +48,32 @@ export const RefreshTokenSchema = z
   })
   .strict();
 
+export const ForgotPasswordSchema = z
+  .object({
+    email: z
+      .string()
+      .trim()
+      .email()
+      .meta({ example: 'max.mustermann@example.com' }),
+  })
+  .strict();
+
+export const ResetPasswordSchema = z
+  .object({
+    token: z.string().min(20).max(200),
+    password: bsiPasswordSchema,
+  })
+  .strict();
+
+export const VerifyEmailSchema = z
+  .object({
+    token: z.string().min(20).max(200),
+  })
+  .strict();
+
 export class RegisterDto extends createZodDto(RegisterSchema) {}
+export class ForgotPasswordDto extends createZodDto(ForgotPasswordSchema) {}
+export class ResetPasswordDto extends createZodDto(ResetPasswordSchema) {}
+export class VerifyEmailDto extends createZodDto(VerifyEmailSchema) {}
 export class LoginDto extends createZodDto(LoginSchema) {}
 export class RefreshTokenDto extends createZodDto(RefreshTokenSchema) {}

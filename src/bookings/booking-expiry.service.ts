@@ -4,6 +4,7 @@ import { SchedulerRegistry } from '@nestjs/schedule';
 import {
   BookingActor,
   BookingStatus,
+  NotificationType,
   PaymentStatus,
   Prisma,
 } from '@prisma/client';
@@ -12,6 +13,8 @@ import { PrismaService } from 'prisma/prisma.service';
 import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { idempotencyKey } from 'src/common/stripe/idempotency-key.util';
 import { DepositsService } from 'src/deposits/deposits.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
+import { bookingSummary } from 'src/notifications/notification-templates';
 
 // Payment states in which no money has moved and none can move once the
 // PaymentIntent is canceled — only these bookings may be expired.
@@ -24,7 +27,7 @@ const UNPAID_PAYMENT_STATUSES: PaymentStatus[] = [
 const BATCH_SIZE = 100;
 
 type OverdueBooking = Prisma.BookingGetPayload<{
-  include: { payment: true; deposit: true };
+  include: { payment: true; deposit: true; car: true };
 }>;
 
 // Releases calendar dates held by bookings that will never happen:
@@ -41,6 +44,7 @@ export class BookingExpiryService implements OnModuleInit {
     private readonly config: ConfigService,
     private readonly schedulerRegistry: SchedulerRegistry,
     private readonly depositsService: DepositsService,
+    private readonly notifications: NotificationsService,
   ) {}
 
   onModuleInit() {
@@ -61,17 +65,43 @@ export class BookingExpiryService implements OnModuleInit {
   }
 
   async run(now = new Date()): Promise<void> {
-    const unanswered = await this.prisma.booking.updateMany({
+    // Requests the owner never answered before the start
+    const unanswered = await this.prisma.booking.findMany({
       where: { bookingStatus: BookingStatus.PENDING, startAt: { lte: now } },
-      data: {
-        bookingStatus: BookingStatus.EXPIRED,
-        cancelledAt: now,
-        cancelledBy: BookingActor.SYSTEM,
-        cancellationReason: 'request_not_answered',
-      },
+      include: { car: true },
+      take: BATCH_SIZE,
     });
-    if (unanswered.count > 0) {
-      this.logger.log(`Expired ${unanswered.count} unanswered request(s)`);
+    for (const booking of unanswered) {
+      await this.prisma
+        .$transaction(async (tx) => {
+          const claimed = await tx.booking.updateMany({
+            where: { id: booking.id, bookingStatus: BookingStatus.PENDING },
+            data: {
+              bookingStatus: BookingStatus.EXPIRED,
+              cancelledAt: now,
+              cancelledBy: BookingActor.SYSTEM,
+              cancellationReason: 'request_not_answered',
+            },
+          });
+          if (claimed.count !== 1) return;
+          await this.notifications.enqueue(
+            {
+              userId: booking.renterId,
+              type: NotificationType.BOOKING_EXPIRED,
+              dedupeKey: `booking-expired:${booking.id}`,
+              payload: {
+                ...bookingSummary(booking, booking.car),
+                reason: 'the owner did not answer in time',
+              },
+            },
+            tx,
+          );
+        })
+        .catch((err) =>
+          this.logger.error(
+            `Could not expire request ${booking.id}: ${String(err)}`,
+          ),
+        );
     }
 
     // Only bookings whose payment provably hasn't gone through are picked
@@ -86,7 +116,7 @@ export class BookingExpiryService implements OnModuleInit {
           { payment: { status: { in: UNPAID_PAYMENT_STATUSES } } },
         ],
       },
-      include: { payment: true, deposit: true },
+      include: { payment: true, deposit: true, car: true },
       orderBy: { paymentDueAt: 'asc' },
       take: BATCH_SIZE,
     });
@@ -141,6 +171,18 @@ export class BookingExpiryService implements OnModuleInit {
       // Any deposit (pending card or hold) is returned by the release job;
       // it doesn't hold the dates, so it never blocks the expiry itself.
       await this.depositsService.scheduleRelease(booking.id, now, tx);
+      await this.notifications.enqueue(
+        {
+          userId: booking.renterId,
+          type: NotificationType.BOOKING_EXPIRED,
+          dedupeKey: `booking-expired:${booking.id}`,
+          payload: {
+            ...bookingSummary(booking, booking.car),
+            reason: 'payment was not completed in time',
+          },
+        },
+        tx,
+      );
     });
 
     this.logger.log(`Booking ${booking.id} expired: not paid in time`);

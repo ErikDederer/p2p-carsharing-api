@@ -21,7 +21,12 @@ export class HttpExceptionFilter implements ExceptionFilter {
     const status = exception.getStatus();
     const exceptionResponse = exception.getResponse() as
       | string
-      | { message: string | string[]; error?: string; code?: string };
+      | {
+          message: string | string[];
+          error?: string;
+          code?: string;
+          details?: unknown;
+        };
 
     if (status >= 500) {
       this.logger.error({ err: exception }, exception.message);
@@ -37,6 +42,12 @@ export class HttpExceptionFilter implements ExceptionFilter {
       typeof exceptionResponse === 'string'
         ? undefined
         : exceptionResponse.code;
+    // Optional machine-readable specifics next to `code` (e.g. the list of
+    // reasons an account can't be deleted). Forwarded only when present.
+    const details =
+      typeof exceptionResponse === 'string'
+        ? undefined
+        : exceptionResponse.details;
 
     response.status(status).json({
       statusCode: status,
@@ -49,6 +60,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
           ? exception.message
           : exceptionResponse.error,
       ...(code ? { code } : {}),
+      ...(details !== undefined ? { details } : {}),
     });
   }
 }

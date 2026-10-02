@@ -1,6 +1,7 @@
 import { Module } from '@nestjs/common';
 import { PassportModule } from '@nestjs/passport';
 import { AuthService } from './auth.service';
+import { AccountTokensService } from './account-tokens.service';
 import { JwtStrategy } from './jwt.strategy';
 import { JwtRefreshStrategy } from './jwt-refresh.strategy';
 import { PrismaService } from 'prisma/prisma.service';
@@ -24,7 +25,13 @@ import type { StringValue } from 'ms';
       }),
     }),
   ],
-  providers: [AuthService, JwtStrategy, JwtRefreshStrategy, PrismaService],
+  providers: [
+    AuthService,
+    AccountTokensService,
+    JwtStrategy,
+    JwtRefreshStrategy,
+    PrismaService,
+  ],
   controllers: [AuthController],
 })
 export class AuthModule {}

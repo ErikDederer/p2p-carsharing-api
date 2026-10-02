@@ -10,6 +10,7 @@ import Stripe from 'stripe';
 import { PrismaService } from 'prisma/prisma.service';
 import { BookingExpiryService } from './booking-expiry.service';
 import { DepositsService } from 'src/deposits/deposits.service';
+import { NotificationsService } from 'src/notifications/notifications.service';
 
 describe('BookingExpiryService', () => {
   const now = new Date('2026-08-01T12:00:00.000Z');
@@ -22,8 +23,15 @@ describe('BookingExpiryService', () => {
     $transaction: jest.Mock;
   };
 
+  let pendingRows: object[] = [];
+  let overdueRows: object[] = [];
+  const car = { brand: 'VW', model: 'Golf' };
   const overdue = (patch: object = {}) => ({
     id: 'b1',
+    renterId: 'renter1',
+    startAt: new Date('2026-08-03T12:00:00Z'),
+    endAt: new Date('2026-08-05T12:00:00Z'),
+    car,
     bookingStatus: BookingStatus.CONFIRMED,
     payment: {
       id: 'pay1',
@@ -35,9 +43,13 @@ describe('BookingExpiryService', () => {
   });
 
   let depositsService: { scheduleRelease: jest.Mock };
+  let notifications: { enqueue: jest.Mock };
 
   beforeEach(() => {
+    pendingRows = [];
+    overdueRows = [];
     depositsService = { scheduleRelease: jest.fn() };
+    notifications = { enqueue: jest.fn() };
     stripe = {
       paymentIntents: {
         cancel: jest.fn().mockResolvedValue({ status: 'canceled' }),
@@ -47,7 +59,13 @@ describe('BookingExpiryService', () => {
     prisma = {
       booking: {
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
-        findMany: jest.fn().mockResolvedValue([]),
+        findMany: jest.fn((args: { where: { bookingStatus: string } }) =>
+          Promise.resolve(
+            args.where.bookingStatus === BookingStatus.PENDING
+              ? pendingRows
+              : overdueRows,
+          ),
+        ),
       },
       payment: { updateMany: jest.fn() },
       deposit: { updateMany: jest.fn() },
@@ -59,14 +77,17 @@ describe('BookingExpiryService', () => {
       { get: jest.fn() } as unknown as ConfigService,
       {} as SchedulerRegistry,
       depositsService as unknown as DepositsService,
+      notifications as unknown as NotificationsService,
     );
   });
 
-  it('expires PENDING requests whose start has passed', async () => {
+  it('expires PENDING requests whose start has passed and tells the renter', async () => {
+    pendingRows = [overdue({ bookingStatus: BookingStatus.PENDING })];
+
     await service.run(now);
 
     expect(prisma.booking.updateMany).toHaveBeenCalledWith({
-      where: { bookingStatus: BookingStatus.PENDING, startAt: { lte: now } },
+      where: { id: 'b1', bookingStatus: BookingStatus.PENDING },
       data: {
         bookingStatus: BookingStatus.EXPIRED,
         cancelledAt: now,
@@ -74,12 +95,20 @@ describe('BookingExpiryService', () => {
         cancellationReason: 'request_not_answered',
       },
     });
+    expect(notifications.enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: 'renter1',
+        type: 'BOOKING_EXPIRED',
+        dedupeKey: 'booking-expired:b1',
+      }),
+      prisma,
+    );
   });
 
   it('only selects overdue bookings whose payment provably has not gone through', async () => {
     await service.run(now);
 
-    const { where } = prisma.booking.findMany.mock.calls[0][0] as {
+    const { where } = prisma.booking.findMany.mock.calls[1][0] as {
       where: { OR: unknown[] };
     };
     expect(where).toMatchObject({
@@ -91,7 +120,7 @@ describe('BookingExpiryService', () => {
   });
 
   it('cancels the open PaymentIntent, then expires the booking and frees the dates', async () => {
-    prisma.booking.findMany.mockResolvedValue([overdue()]);
+    overdueRows = [overdue()];
 
     await service.run(now);
 
@@ -113,7 +142,7 @@ describe('BookingExpiryService', () => {
   });
 
   it('keeps the dates when the renter is paying right now (cancel fails, PI not canceled)', async () => {
-    prisma.booking.findMany.mockResolvedValue([overdue()]);
+    overdueRows = [overdue()];
     stripe.paymentIntents.cancel.mockRejectedValue(
       new Error(
         'You cannot cancel this PaymentIntent because it has a status of succeeded',
@@ -127,7 +156,7 @@ describe('BookingExpiryService', () => {
   });
 
   it('treats an already-canceled PaymentIntent as safe to expire', async () => {
-    prisma.booking.findMany.mockResolvedValue([overdue()]);
+    overdueRows = [overdue()];
     stripe.paymentIntents.cancel.mockRejectedValue(
       new Error('already canceled'),
     );
@@ -139,7 +168,7 @@ describe('BookingExpiryService', () => {
   });
 
   it('expires a booking that never started checkout without calling Stripe', async () => {
-    prisma.booking.findMany.mockResolvedValue([overdue({ payment: null })]);
+    overdueRows = [overdue({ payment: null })];
 
     await service.run(now);
 
@@ -148,7 +177,7 @@ describe('BookingExpiryService', () => {
   });
 
   it('schedules any deposit for release instead of blocking the expiry on it', async () => {
-    prisma.booking.findMany.mockResolvedValue([
+    overdueRows = [
       overdue({
         payment: null,
         deposit: {
@@ -157,7 +186,7 @@ describe('BookingExpiryService', () => {
           status: DepositStatus.AUTHORIZED,
         },
       }),
-    ]);
+    ];
 
     await service.run(now);
 
@@ -170,10 +199,10 @@ describe('BookingExpiryService', () => {
   });
 
   it('one failing booking does not stop the rest of the batch', async () => {
-    prisma.booking.findMany.mockResolvedValue([
+    overdueRows = [
       overdue({ id: 'broken' }),
       overdue({ id: 'ok', payment: null }),
-    ]);
+    ];
     stripe.paymentIntents.cancel.mockRejectedValueOnce(new Error('network'));
     stripe.paymentIntents.retrieve.mockRejectedValueOnce(new Error('network'));
 

@@ -49,4 +49,22 @@ describe('HttpExceptionFilter', () => {
     expect(body).not.toHaveProperty('code');
     expect(body.message).toBe('Only confirmed bookings can be paid for');
   });
+
+  it('forwards details next to code when present', () => {
+    filter.catch(
+      new BadRequestException({
+        code: 'ACCOUNT_HAS_OBLIGATIONS',
+        message: 'x',
+        details: { blockers: ['PAYOUT_PENDING'] },
+      }),
+      host,
+    );
+
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        code: 'ACCOUNT_HAS_OBLIGATIONS',
+        details: { blockers: ['PAYOUT_PENDING'] },
+      }),
+    );
+  });
 });
