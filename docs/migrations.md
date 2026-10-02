@@ -35,9 +35,18 @@ Never edit a database by hand.
 Only as part of a release from `dev` to `main`, with a backup, the same
 pre-checks, and `prisma migrate deploy`. Not done from feature branches.
 
+## Supabase: every new table needs RLS
+
+Supabase exposes tables through its Data API to anyone holding the public
+anon key. Each migration that creates a table must also run
+`ALTER TABLE "<table>" ENABLE ROW LEVEL SECURITY;` (no policies — the API
+connects as the table owner and is unaffected). Check after migrating:
+Supabase → Advisors → Security (`rls_disabled_in_public` must be empty).
+
 ## Notes per migration
 
 | Migration | What it needs to know |
 |---|---|
 | `20261001120000_booking_status_handover_values` | Adds enum values only. Separate file because PostgreSQL can't use a new enum value in the same transaction. |
 | `20261001120100_booking_terms_and_overlap_guard` | Creates `btree_gist` in schema `extensions` (Supabase default). Backfills the cents/policy snapshot for existing bookings from their Decimal columns and the current car. Existing `CONFIRMED` bookings get no `payment_due_at`, so the expiry job never touches them. |
+| `20261002100000_enable_rls_on_all_tables` | Enables RLS (no policies) on all tables so the Supabase Data API can't read or write them; the backend is the table owner and is not affected. |
