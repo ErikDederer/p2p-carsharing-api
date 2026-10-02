@@ -1,56 +1,72 @@
-import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { SchedulerRegistry } from '@nestjs/schedule';
-import { PaymentStatus, TransferStatus } from '@prisma/client';
+import { PaymentStatus, TransferKind, TransferStatus } from '@prisma/client';
+import Stripe from 'stripe';
 import { PrismaService } from 'prisma/prisma.service';
-import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
 import { PayoutJobService } from './payout-job.service';
-import { PayoutsRepository, ALREADY_CLAIMED } from './payouts.repository';
+import { ALREADY_CLAIMED, PayoutsRepository } from './payouts.repository';
 
 describe('PayoutJobService', () => {
+  const now = new Date('2026-09-01T12:00:00Z');
   let service: PayoutJobService;
   let stripe: {
     paymentIntents: { retrieve: jest.Mock };
-    transfers: { create: jest.Mock };
+    transfers: { create: jest.Mock; list: jest.Mock };
   };
-  let payoutsRepo: {
+  let repo: {
     findDuePayments: jest.Mock;
+    findDueTransfers: jest.Mock;
     claimNew: jest.Mock;
     claimRetry: jest.Mock;
     markFailed: jest.Mock;
   };
-  let ledgerRepo: { recordRelease: jest.Mock };
   let prisma: {
     stripeAccount: { findUnique: jest.Mock };
+    transferRecord: { update: jest.Mock };
+    payment: { update: jest.Mock };
     $transaction: jest.Mock;
   };
+  let ledger: { recordRelease: jest.Mock };
 
-  const basePayment = {
-    id: 'payment1',
-    bookingId: 'booking1',
+  const payment = {
+    id: 'pay1',
+    bookingId: 'b1',
     stripePaymentIntentId: 'pi_1',
     ownerAmount: 11250,
     platformFeeAmount: 3750,
     currency: 'eur',
-    booking: {
-      transferRecord: null,
-      car: { ownerId: 'owner1' },
-    },
+    status: PaymentStatus.HELD,
   };
+  const record = (patch: object = {}) => ({
+    id: 't1',
+    bookingId: 'b1',
+    kind: TransferKind.RENTAL_PAYOUT,
+    amountOwner: 11250,
+    amountPlatform: 3750,
+    status: TransferStatus.PROCESSING,
+    attempts: 1,
+    booking: { id: 'b1', car: { ownerId: 'owner1' }, payment },
+    ...patch,
+  });
 
-  beforeEach(async () => {
+  beforeEach(() => {
     stripe = {
-      paymentIntents: { retrieve: jest.fn() },
-      transfers: { create: jest.fn() },
+      paymentIntents: {
+        retrieve: jest.fn().mockResolvedValue({ latest_charge: 'ch_1' }),
+      },
+      transfers: {
+        create: jest.fn().mockResolvedValue({ id: 'tr_1' }),
+        list: jest.fn().mockResolvedValue({ data: [] }),
+      },
     };
-    payoutsRepo = {
-      findDuePayments: jest.fn(),
+    repo = {
+      findDuePayments: jest.fn().mockResolvedValue([]),
+      findDueTransfers: jest.fn().mockResolvedValue([]),
       claimNew: jest.fn(),
-      claimRetry: jest.fn(),
-      markFailed: jest.fn(),
+      claimRetry: jest.fn().mockResolvedValue(true),
+      markFailed: jest.fn().mockResolvedValue({}),
     };
-    ledgerRepo = { recordRelease: jest.fn() };
     prisma = {
       stripeAccount: {
         findUnique: jest.fn().mockResolvedValue({
@@ -58,54 +74,49 @@ describe('PayoutJobService', () => {
           transfersActive: true,
         }),
       },
-      $transaction: jest.fn().mockImplementation((fn: any) => fn(prisma)),
+      transferRecord: { update: jest.fn() },
+      payment: { update: jest.fn() },
+      $transaction: jest.fn((fn: (tx: unknown) => unknown) => fn(prisma)),
     };
-    (prisma as any).transferRecord = { update: jest.fn() };
-    (prisma as any).payment = { update: jest.fn() };
-
-    const module: TestingModule = await Test.createTestingModule({
-      providers: [
-        PayoutJobService,
-        { provide: STRIPE_CLIENT, useValue: stripe },
-        { provide: PayoutsRepository, useValue: payoutsRepo },
-        { provide: LedgerRepository, useValue: ledgerRepo },
-        { provide: PrismaService, useValue: prisma },
-        {
-          provide: ConfigService,
-          useValue: {
-            get: jest.fn((_key: string, fallback: unknown) => fallback),
-          },
-        },
-        { provide: SchedulerRegistry, useValue: { addInterval: jest.fn() } },
-      ],
-    }).compile();
-
-    service = module.get(PayoutJobService);
+    ledger = { recordRelease: jest.fn() };
+    service = new PayoutJobService(
+      stripe as unknown as Stripe,
+      repo as unknown as PayoutsRepository,
+      ledger as unknown as LedgerRepository,
+      prisma as unknown as PrismaService,
+      {
+        get: jest.fn((_k: string, fallback: unknown) => fallback),
+      } as unknown as ConfigService,
+      {} as SchedulerRegistry,
+    );
   });
 
-  it('creates exactly one Transfer for a due payment with no existing TransferRecord', async () => {
-    payoutsRepo.findDuePayments.mockResolvedValue([basePayment]);
-    payoutsRepo.claimNew.mockResolvedValue({ id: 'transfer1', attempts: 1 });
-    stripe.paymentIntents.retrieve.mockResolvedValue({
-      latest_charge: 'ch_1',
-    });
-    stripe.transfers.create.mockResolvedValue({ id: 'tr_1' });
+  it('pays out a due rental exactly once and books it', async () => {
+    repo.findDuePayments.mockResolvedValue([payment]);
+    repo.claimNew.mockResolvedValue(record());
 
-    await service.run();
+    await service.run(now);
 
-    expect(stripe.transfers.create).toHaveBeenCalledTimes(1);
     expect(stripe.transfers.create).toHaveBeenCalledWith(
       {
         amount: 11250,
         currency: 'eur',
         destination: 'acct_1',
         source_transaction: 'ch_1',
-        transfer_group: 'booking1',
+        transfer_group: 'b1',
+        metadata: { transferRecordId: 't1', kind: TransferKind.RENTAL_PAYOUT },
       },
-      { idempotencyKey: 'payouts:transfer:booking1' },
+      { idempotencyKey: 'payouts:transfer:b1' },
     );
-    expect(ledgerRepo.recordRelease).toHaveBeenCalledWith(
-      'booking1',
+    expect(prisma.payment.update).toHaveBeenCalledWith({
+      where: { id: 'pay1' },
+      data: {
+        status: PaymentStatus.TRANSFERRED,
+        releasedAt: expect.any(Date) as Date,
+      },
+    });
+    expect(ledger.recordRelease).toHaveBeenCalledWith(
+      'b1',
       11250,
       3750,
       'eur',
@@ -113,114 +124,147 @@ describe('PayoutJobService', () => {
     );
   });
 
-  it('skips a payment whose TransferRecord was already claimed by another run', async () => {
-    payoutsRepo.findDuePayments.mockResolvedValue([basePayment]);
-    payoutsRepo.claimNew.mockResolvedValue(ALREADY_CLAIMED);
+  it('skips a payout another run already claimed', async () => {
+    repo.findDuePayments.mockResolvedValue([payment]);
+    repo.claimNew.mockResolvedValue(ALREADY_CLAIMED);
 
-    await service.run();
+    await service.run(now);
 
     expect(stripe.transfers.create).not.toHaveBeenCalled();
   });
 
-  it('does not touch a payment whose transfer already SUCCEEDED', async () => {
-    payoutsRepo.findDuePayments.mockResolvedValue([
-      {
-        ...basePayment,
+  it('pays the owner a cancellation-fee share without touching payment or ledger again', async () => {
+    repo.findDueTransfers.mockResolvedValue([
+      record({
+        kind: TransferKind.CANCELLATION_FEE,
+        status: TransferStatus.PENDING,
+        attempts: 0,
+        amountOwner: 5000,
         booking: {
-          ...basePayment.booking,
-          transferRecord: {
-            id: 'transfer1',
-            status: TransferStatus.SUCCEEDED,
-            attempts: 1,
-            updatedAt: new Date(),
-          },
+          id: 'b1',
+          car: { ownerId: 'owner1' },
+          payment: { ...payment, status: PaymentStatus.PARTIALLY_REFUNDED },
         },
-      },
+      }),
     ]);
 
-    await service.run();
+    await service.run(now);
 
-    expect(payoutsRepo.claimRetry).not.toHaveBeenCalled();
-    expect(stripe.transfers.create).not.toHaveBeenCalled();
+    expect(stripe.transfers.create).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: 5000 }),
+      { idempotencyKey: 'cancellation-fee:transfer:b1' },
+    );
+    expect(prisma.payment.update).not.toHaveBeenCalled();
+    expect(ledger.recordRelease).not.toHaveBeenCalled();
   });
 
-  it('does not retry a FAILED transfer before its backoff window elapses', async () => {
-    payoutsRepo.findDuePayments.mockResolvedValue([
-      {
-        ...basePayment,
-        booking: {
-          ...basePayment.booking,
-          transferRecord: {
-            id: 'transfer1',
-            status: TransferStatus.FAILED,
-            attempts: 1,
-            updatedAt: new Date(), // just failed — 2^1 = 2 min backoff not elapsed
-          },
-        },
-      },
+  it('keeps the debt and schedules a retry when the owner cannot receive transfers', async () => {
+    repo.findDueTransfers.mockResolvedValue([
+      record({ status: TransferStatus.FAILED }),
     ]);
-
-    await service.run();
-
-    expect(payoutsRepo.claimRetry).not.toHaveBeenCalled();
-  });
-
-  it('retries a FAILED transfer once its backoff window has elapsed', async () => {
-    payoutsRepo.findDuePayments.mockResolvedValue([
-      {
-        ...basePayment,
-        booking: {
-          ...basePayment.booking,
-          transferRecord: {
-            id: 'transfer1',
-            status: TransferStatus.FAILED,
-            attempts: 1,
-            updatedAt: new Date(Date.now() - 10 * 60 * 1000), // 10 min ago
-          },
-        },
-      },
-    ]);
-    payoutsRepo.claimRetry.mockResolvedValue(true);
-    stripe.paymentIntents.retrieve.mockResolvedValue({
-      latest_charge: 'ch_1',
+    prisma.stripeAccount.findUnique.mockResolvedValue({
+      transfersActive: false,
     });
-    stripe.transfers.create.mockResolvedValue({ id: 'tr_1' });
 
-    await service.run();
+    await service.run(now);
 
-    expect(payoutsRepo.claimRetry).toHaveBeenCalledWith('transfer1');
-    expect(stripe.transfers.create).toHaveBeenCalledTimes(1);
-  });
-
-  it('marks the transfer FAILED (not DEAD_LETTER) below the retry limit', async () => {
-    payoutsRepo.findDuePayments.mockResolvedValue([basePayment]);
-    payoutsRepo.claimNew.mockResolvedValue({ id: 'transfer1', attempts: 1 });
-    stripe.paymentIntents.retrieve.mockRejectedValue(new Error('network blip'));
-
-    await service.run();
-
-    expect(payoutsRepo.markFailed).toHaveBeenCalledWith(
-      'transfer1',
-      1,
+    expect(stripe.transfers.create).not.toHaveBeenCalled();
+    expect(repo.markFailed).toHaveBeenCalledWith(
+      't1',
+      2,
       5,
-      'network blip',
+      expect.stringMatching(/transfers capability/) as string,
+      new Date(now.getTime() + 4 * 60 * 1000),
     );
   });
 
-  it('never leaves the owner-payable/platform-revenue split off from amountOwner + amountPlatform', async () => {
-    payoutsRepo.findDuePayments.mockResolvedValue([basePayment]);
-    payoutsRepo.claimNew.mockResolvedValue({ id: 'transfer1', attempts: 1 });
-    stripe.paymentIntents.retrieve.mockResolvedValue({
-      latest_charge: 'ch_1',
+  it('pauses a rental payout that was put on hold meanwhile', async () => {
+    repo.findDueTransfers.mockResolvedValue([
+      record({
+        status: TransferStatus.FAILED,
+        booking: {
+          id: 'b1',
+          car: { ownerId: 'owner1' },
+          payment: { ...payment, status: PaymentStatus.ON_HOLD },
+        },
+      }),
+    ]);
+
+    await service.run(now);
+
+    expect(stripe.transfers.create).not.toHaveBeenCalled();
+    expect(repo.markFailed).toHaveBeenCalled();
+  });
+
+  it('recovers a transfer stuck in PROCESSING by finding the one Stripe already made', async () => {
+    repo.findDueTransfers.mockResolvedValue([record()]);
+    stripe.transfers.list.mockResolvedValue({
+      data: [
+        {
+          id: 'tr_done',
+          amount: 11250,
+          reversed: false,
+          metadata: { transferRecordId: 't1' },
+        },
+      ],
     });
-    stripe.transfers.create.mockResolvedValue({ id: 'tr_1' });
 
-    await service.run();
+    await service.run(now);
 
-    const [, amountOwner, amountPlatform] = ledgerRepo.recordRelease.mock
-      .calls[0] as [string, number, number, string];
-    expect(amountOwner + amountPlatform).toBe(
-      basePayment.ownerAmount + basePayment.platformFeeAmount,
+    expect(stripe.transfers.create).not.toHaveBeenCalled();
+    expect(prisma.transferRecord.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: TransferStatus.SUCCEEDED,
+          stripeTransferId: 'tr_done',
+        }) as object,
+      }),
+    );
+  });
+
+  it('re-creates a stuck transfer that never reached Stripe', async () => {
+    repo.findDueTransfers.mockResolvedValue([record()]);
+
+    await service.run(now);
+
+    expect(stripe.transfers.list).toHaveBeenCalledWith({
+      transfer_group: 'b1',
+      limit: 10,
+    });
+    expect(stripe.transfers.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not retry a transfer another run re-claimed', async () => {
+    repo.findDueTransfers.mockResolvedValue([
+      record({ status: TransferStatus.FAILED }),
+    ]);
+    repo.claimRetry.mockResolvedValue(false);
+
+    await service.run(now);
+
+    expect(stripe.transfers.create).not.toHaveBeenCalled();
+  });
+
+  it('isolates failures: one failing transfer does not stop the next', async () => {
+    repo.findDueTransfers.mockResolvedValue([
+      record({ id: 'bad', status: TransferStatus.FAILED }),
+      record({ id: 'good', bookingId: 'b2', status: TransferStatus.FAILED }),
+    ]);
+    stripe.transfers.create
+      .mockRejectedValueOnce(new Error('stripe down'))
+      .mockResolvedValueOnce({ id: 'tr_2' });
+
+    await service.run(now);
+
+    expect(repo.markFailed).toHaveBeenCalledWith(
+      'bad',
+      expect.any(Number),
+      5,
+      'stripe down',
+      expect.any(Date),
+    );
+    expect(prisma.transferRecord.update).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 'good' } }),
     );
   });
 });

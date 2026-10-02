@@ -11,6 +11,7 @@ import Stripe from 'stripe';
 import { PrismaService } from 'prisma/prisma.service';
 import { STRIPE_CLIENT } from 'src/common/stripe/stripe.constants';
 import { LedgerRepository } from 'src/common/ledger/ledger.repository';
+import { CancellationService } from 'src/refunds/cancellation.service';
 import { resolvePaymentTransition } from './payment-state-machine';
 import { PermanentWebhookError } from './webhook-errors';
 
@@ -51,6 +52,7 @@ export class StripeSyncService {
     @Inject(STRIPE_CLIENT) private readonly stripe: Stripe,
     private readonly prisma: PrismaService,
     private readonly ledgerRepo: LedgerRepository,
+    private readonly cancellationService: CancellationService,
   ) {}
 
   async syncPaymentIntent(paymentIntentId: string): Promise<void> {
@@ -157,12 +159,9 @@ export class StripeSyncService {
         booking &&
         !PAYABLE_BOOKING_STATUSES.includes(booking.bookingStatus)
       ) {
-        // Paid after the booking was cancelled/expired. The money is
-        // recorded (escrow) and never paid out (no completion = no payout
-        // window); refunding it is handled by the cancellation flow.
-        this.logger.error(
-          `ALERT: payment ${payment.id} captured for ${booking.bookingStatus} booking ${payment.bookingId} — needs refund`,
-        );
+        // Paid after the booking was cancelled/expired (the renter was
+        // mid-payment). The capture is booked above; refund it in full.
+        await this.cancellationService.refundLatePayment(payment.id);
       }
     }
   }
@@ -308,6 +307,16 @@ export class StripeSyncService {
       where: { stripeRefundId },
       include: { payment: { select: { currency: true } } },
     });
+    if (!local && refund.metadata?.refundId) {
+      // Our own refund whose Stripe id isn't stored yet (RefundsProcessor
+      // is between the Stripe call and the DB update) — retry shortly.
+      const pending = await this.prisma.refund.findUnique({
+        where: { id: refund.metadata.refundId },
+      });
+      if (pending) {
+        throw new Error(`Refund ${pending.id} is still being submitted`);
+      }
+    }
     if (!local) {
       const paymentIntentId =
         typeof refund.payment_intent === 'string'
