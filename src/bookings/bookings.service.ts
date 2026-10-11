@@ -260,6 +260,12 @@ export class BookingsService {
     const bookings = await this.prisma.booking.findMany({
       where: { renterId },
       include: {
+        // Status only — lets the list show "pay now" / "paid" without a
+        // request per booking.
+        payment: {
+          select: { status: true, amountTotal: true, currency: true },
+        },
+        deposit: { select: { status: true, amount: true } },
         car: {
           include: {
             photos: true,
@@ -394,6 +400,10 @@ export class BookingsService {
         car: { ownerId },
       },
       include: {
+        payment: {
+          select: { status: true, amountTotal: true, currency: true },
+        },
+        deposit: { select: { status: true, amount: true } },
         car: {
           include: {
             photos: { orderBy: { sortOrder: 'asc' }, take: 1 },
