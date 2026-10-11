@@ -41,7 +41,7 @@ async function bootstrap() {
   app.setGlobalPrefix('api/v1');
 
   const config = new DocumentBuilder()
-    .setTitle('Lunar Carsharing API')
+    .setTitle('P2P Carsharing API')
     .setDescription('Carsharing P2P platform')
     .setVersion('1.0')
     .addBearerAuth()
