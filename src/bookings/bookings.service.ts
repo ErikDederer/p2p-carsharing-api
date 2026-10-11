@@ -21,7 +21,10 @@ import { DepositsService } from 'src/deposits/deposits.service';
 import { NotificationsService } from 'src/notifications/notifications.service';
 import { bookingSummary } from 'src/notifications/notification-templates';
 import { ERROR_CODES } from 'src/common/errors/error-codes';
-import { isExclusionViolation } from 'src/common/prisma/prisma-errors';
+import {
+  isExclusionViolation,
+  isTransientDbError,
+} from 'src/common/prisma/prisma-errors';
 import { calculateBookingTerms, centsToDecimal } from './booking-terms';
 
 // States in which a booking occupies the car's calendar. Must match the
@@ -257,6 +260,12 @@ export class BookingsService {
     const bookings = await this.prisma.booking.findMany({
       where: { renterId },
       include: {
+        // Status only — lets the list show "pay now" / "paid" without a
+        // request per booking.
+        payment: {
+          select: { status: true, amountTotal: true, currency: true },
+        },
+        deposit: { select: { status: true, amount: true } },
         car: {
           include: {
             photos: true,
@@ -391,6 +400,10 @@ export class BookingsService {
         car: { ownerId },
       },
       include: {
+        payment: {
+          select: { status: true, amountTotal: true, currency: true },
+        },
+        deposit: { select: { status: true, amount: true } },
         car: {
           include: {
             photos: { orderBy: { sortOrder: 'asc' }, take: 1 },
@@ -451,26 +464,32 @@ export class BookingsService {
       ),
     );
 
-    let claimed: { count: number };
-    try {
-      // Conditional update = atomic PENDING -> CONFIRMED transition; the
-      // exclusion constraint rejects it if another confirmed booking
-      // overlaps, even when both confirmations run at the same instant.
-      claimed = await this.prisma.booking.updateMany({
-        where: { id: bookingId, bookingStatus: BookingStatus.PENDING },
-        data: {
-          bookingStatus: BookingStatus.CONFIRMED,
-          confirmedAt: now,
-          paymentDueAt,
-        },
-      });
-    } catch (err) {
-      if (isExclusionViolation(err, OVERLAP_CONSTRAINT)) {
-        throw datesUnavailable(
-          'Cannot confirm. Another booking was already approved for these dates.',
-        );
+    let claimed: { count: number } | undefined;
+    for (let attempt = 1; !claimed; attempt++) {
+      try {
+        // Conditional update = atomic PENDING -> CONFIRMED transition; the
+        // exclusion constraint rejects it if another confirmed booking
+        // overlaps, even when both confirmations run at the same instant.
+        claimed = await this.prisma.booking.updateMany({
+          where: { id: bookingId, bookingStatus: BookingStatus.PENDING },
+          data: {
+            bookingStatus: BookingStatus.CONFIRMED,
+            confirmedAt: now,
+            paymentDueAt,
+          },
+        });
+      } catch (err) {
+        if (isExclusionViolation(err, OVERLAP_CONSTRAINT)) {
+          throw datesUnavailable(
+            'Cannot confirm. Another booking was already approved for these dates.',
+          );
+        }
+        // A concurrent confirmation can make PostgreSQL abort with a
+        // deadlock instead of the constraint error — retrying resolves it
+        // into the proper outcome (success or BOOKING_DATES_UNAVAILABLE).
+        if (isTransientDbError(err) && attempt < 3) continue;
+        throw err;
       }
-      throw err;
     }
 
     const current = await this.prisma.booking.findUniqueOrThrow({
