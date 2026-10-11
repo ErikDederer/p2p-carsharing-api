@@ -286,6 +286,30 @@ describe('BookingsService', () => {
       );
     });
 
+    it('retries a transient deadlock and then reports the real outcome', async () => {
+      prisma.booking.updateMany
+        .mockRejectedValueOnce(
+          Object.assign(new Error('deadlock detected'), { code: '40P01' }),
+        )
+        .mockResolvedValueOnce({ count: 1 });
+
+      await expect(
+        service.confirmBooking('b1', 'owner1'),
+      ).resolves.toMatchObject({ bookingStatus: BookingStatus.CONFIRMED });
+      expect(prisma.booking.updateMany).toHaveBeenCalledTimes(2);
+    });
+
+    it('gives up after three transient failures', async () => {
+      prisma.booking.updateMany.mockRejectedValue(
+        Object.assign(new Error('deadlock detected'), { code: '40P01' }),
+      );
+
+      await expect(service.confirmBooking('b1', 'owner1')).rejects.toThrow(
+        'deadlock',
+      );
+      expect(prisma.booking.updateMany).toHaveBeenCalledTimes(3);
+    });
+
     it('rethrows unrelated database errors', async () => {
       prisma.booking.updateMany.mockRejectedValue(new Error('db down'));
 
